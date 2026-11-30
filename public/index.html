@@ -38,7 +38,15 @@ async function loadShop(){
   const r = await fetch(`/api/public/${slug}`); const j = await r.json();
   shop = j.shop; document.getElementById('shopName').textContent = 'Reserva en ' + shop.name;
   document.getElementById('shopInfo').textContent = `${shop.address} · ${shop.phone} · ${shop.open_time}–${shop.close_time} · Reserva hasta ${shop.booking_window_days} días adelante`;
+  if(!selDate){
+    const d = new Date();
+    for(let i=0;i<7;i++){
+      if(shop.open_days.includes(d.getDay()) && fmt(d) >= fmt(new Date())){ selDate = fmt(d); break; }
+      d.setDate(d.getDate()+1);
+    }
+  }
   renderCal();
+  if(selDate) loadAvail();
 }
 async function loadAvail(){
   if(!selDate) return;
