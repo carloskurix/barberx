@@ -1,0 +1,1 @@
+{"dependencies":{"bcryptjs":"^2.4.3","express":"^4.19.2","jsonwebtoken":"^9.0.2"},"description":"BARBERX — App para Barbería en la nube (multi-barbería, reserva pública, panel de dueño).","engines":{"node":">=22"},"main":"server.js","name":"barberx","scripts":{"start":"node server.js","test":"node test.js"},"type":"commonjs","version":"1.0.0"}

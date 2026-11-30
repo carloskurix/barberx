@@ -1,0 +1,26 @@
+# BARBERX — Render Blueprint (despliegue gratis para pruebas)
+# Uso: en Render, New > Blueprint, conecta el repo GitHub con este archivo.
+# No crea nada por sí solo: Axel debe conectar su cuenta de Render + repo.
+# Plan free: 750 h/mes, se duerme a los 15 min sin tráfico, ~1 min para despertar.
+# Sin tarjeta. La base SQLite vive en el disco efímero del servicio free:
+# SE PUEDE PERDER en cada redeploy/reinicio -> exportar respaldo CSV
+# con GET /api/:slug/export antes de redesplegar (ver README).
+services:
+  - type: web
+    name: barberx
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      # PORT lo fija Render automáticamente; no se define aquí.
+      # DB_PATH no se define en free: usa ./data/barberia.db (efímero).
+      # Para producción, cambiar plan a Starter ($7/mes) y usar
+      # Postgres pago ($6/mes + $0.30/GB) o Persistent Disk ($0.25/GB-mes).

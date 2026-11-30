@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BARBERX — Panel de la barbería</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:900px;margin:0 auto;padding:16px;background:#111;color:#eee}
+.card{background:#1c1c1c;border:1px solid #333;border-radius:12px;padding:16px;margin:12px 0}
+button{background:#f5c518;border:0;border-radius:8px;padding:8px 14px;font-weight:700;cursor:pointer;margin:2px}
+select,input{padding:8px;margin:4px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+table{width:100%;border-collapse:collapse} td,th{border-bottom:1px solid #333;padding:6px;text-align:left;font-size:.9rem}
+.tabs button{background:#222;color:#eee} .tabs button.on{background:#f5c518;color:#111}
+</style></head><body>
+<h1><span style="background:#f5c518;color:#111;padding:4px 10px;border-radius:8px">BARBERX</span> · Panel de la barbería</h1>
+<div class="card" id="loginCard">
+  <label>Barbería (slug) <input id="slug" value="axel-prueba"></label>
+  <label>Usuario <input id="user" placeholder="usuario de dueño"></label>
+  <label>Contraseña <input id="pass" type="password"></label>
+  <button id="loginBtn">Entrar</button>
+  <p id="loginMsg"></p>
+  <p><small>¿Primera vez? <a href="/setup.html" style="color:#f5c518">Crea aquí tu cuenta de dueño</a> (sin terminal). También se puede con el endpoint <code>POST /api/setup</code> (ver README). No hay usuario de prueba con contraseña.</small></p>
+</div>
+<div id="app" style="display:none">
+  <p id="who"></p>
+  <div class="tabs">
+    <button class="on" data-t="hoy">Hoy</button><button data-t="reservas">Reservas</button>
+    <button data-t="bloqueos">Horarios bloqueados</button><button data-t="ajustes">Ajustes</button>
+  </div>
+  <div class="card" id="hoy"></div>
+  <div class="card" id="reservas" style="display:none"></div>
+  <div class="card" id="bloqueos" style="display:none">
+    <h3>Bloquear horario</h3>
+    <label>Fecha <input type="date" id="bDate"></label>
+    <label>De <input type="time" id="bStart" value="14:00"></label>
+    <label>A <input type="time" id="bEnd" value="16:00"></label>
+    <label>Barbero <select id="bBarber"><option value="">Toda la barbería</option></select></label>
+    <label>Motivo <input id="bReason" placeholder="Ej. comida, descanso"></label>
+    <button id="bAdd">Crear bloqueo</button>
+    <p id="bMsg"></p><div id="bList"></div>
+  </div>
+  <div class="card" id="ajustes" style="display:none">
+    <h3>Ajustes de reserva</h3>
+    <label>Ventana (días) <input type="number" id="sWindow" value="90"></label>
+    <label>Anticipación mínima (h) <input type="number" id="sLead" value="0"></label>
+    <button id="sSave">Guardar</button><p id="sMsg"></p>
+    <p><a href="/b/axel-prueba" style="color:#f5c518">Ver página pública de reserva →</a></p>
+  </div>
+  <button id="logoutBtn">Cerrar sesión</button>
+</div>
+<script>
+let token=null, slug='axel-prueba', data=null;
+const $=id=>document.getElementById(id);
+const today=()=>new Date().toISOString().slice(0,10);
+async function api(path, opts={}){ opts.headers={...(opts.headers||{}),Authorization:'Bearer '+token,'Content-Type':'application/json'}; return fetch(path,opts); }
+async function load(){
+  const r=await api(`/api/${slug}/shop`); data=await r.json(); if(!data.ok){alert(data.error);return;}
+  $('who').textContent=`${data.shop.name} · ${data.user? '' : ''}Hoy: ${today()}`;
+  const t=data.bookings.filter(b=>b.date===today());
+  $('hoy').innerHTML=`<h3>Hoy (${t.length} citas)</h3>`+ (t.map(b=>`<p>${b.start_time} · ${b.client_name} · ${b.status} · $${(b.price_cents/100).toFixed(0)} <button onclick="compartirPorId(${b.id},this)">Compartir</button></p>`).join('')||'<p>Sin citas hoy.</p>')
+    + `<p>Cobrado hoy (pagos registrados): ver Reportes en la API.</p>`;
+  $('reservas').innerHTML='<h3>Reservas</h3><table><tr><th>Fecha</th><th>Hora</th><th>Cliente</th><th>Estado</th><th></th></tr>'+
+    data.bookings.map(b=>`<tr><td>${b.date}</td><td>${b.start_time}</td><td>${b.client_name}</td><td>${b.status}</td><td><button onclick="compartirPorId(${b.id},this)">Compartir</button>${b.status==='pendiente'?`<button onclick="setSt(${b.id},'confirmada')">Confirmar</button><button onclick="setSt(${b.id},'atendida')">Atendida</button><button onclick="setSt(${b.id},'no_llego')">No llegó</button>`:''}</td></tr>`).join('')+'</table>';
+  $('bList').innerHTML='<h3>Bloqueos activos</h3>'+(data.blocks.map(b=>`<p>${b.date||'semanal/diario'} ${b.start_time||''}-${b.end_time||''} · ${b.reason||''} <button onclick="delBlock(${b.id})">Borrar</button></p>`).join('')||'<p>Sin bloqueos.</p>');
+  const bb=$('bBarber'); bb.innerHTML='<option value="">Toda la barbería</option>'+data.barbers.map(b=>`<option value="${b.id}">${b.name}</option>`).join('');
+  $('sWindow').value=data.shop.booking_window_days; $('sLead').value=data.shop.min_lead_hours;
+}
+window.setSt=async(id,st)=>{await api(`/api/${slug}/bookings/${id}`,{method:'PATCH',body:JSON.stringify({status:st})});load();};
+window.delBlock=async(id)=>{await api(`/api/${slug}/blocks/${id}`,{method:'DELETE'});load();};
+// Aviso por Compartir (alternativa al botón directo): usa el menú del teléfono
+// (navigator.share) y el dueño elige WhatsApp o Mensajes. No abre enlaces
+// externos ni navega a ningún lado. Respaldo: copiar el texto.
+function msgCita(b){
+  const s=(data.services.find(x=>x.id===b.service_id)||{}).name||'tu cita';
+  const br=(data.barbers.find(x=>x.id===b.barber_id)||{}).name||'';
+  return `Hola ${b.client_name}, te recordamos tu cita ${b.date} a las ${b.start_time} en ${data.shop.name} (${s}${br?` con ${br}`:''}). ¡Te esperamos!`;
+}
+async function compartirCita(b,btn){
+  const texto=msgCita(b);
+  if(navigator.share){
+    try{ await navigator.share({text:texto}); if(btn) btn.textContent='Compartido ✓'; return; }
+    catch(e){ if(e && e.name==='AbortError') return; }
+  }
+  try{ await navigator.clipboard.writeText(texto); }
+  catch(e){ const t=document.createElement('textarea'); t.value=texto; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); }
+  if(btn) btn.textContent='Copiado ✓';
+  setTimeout(()=>{ if(btn) btn.textContent='Compartir'; },2000);
+}
+window.compartirPorId=async(id,btn)=>{ const b=data.bookings.find(x=>x.id===id); if(b) compartirCita(b,btn); };
+$('loginBtn').onclick=async()=>{
+  slug=$('slug').value.trim();
+  const r=await fetch(`/api/${slug}/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('user').value,password:$('pass').value})});
+  const j=await r.json();
+  if(!j.ok){$('loginMsg').textContent='❌ '+j.error;return;}
+  token=j.token; $('loginCard').style.display='none'; $('app').style.display='block'; $('who').textContent=`Hola, ${j.user.displayName} (${j.user.role})`; load();
+};
+$('logoutBtn').onclick=()=>{token=null;location.reload();};
+$('bAdd').onclick=async()=>{
+  const r=await api(`/api/${slug}/blocks`,{method:'POST',body:JSON.stringify({date:$('bDate').value,barberId:$('bBarber').value?+$('bBarber').value:null,startTime:$('bStart').value,endTime:$('bEnd').value,reason:$('bReason').value})});
+  const j=await r.json(); $('bMsg').textContent=j.ok?`✅ Bloqueo creado. Citas afectadas: ${j.conflictCount}`:'❌ '+j.error; if(j.ok) load();
+};
+$('sSave').onclick=async()=>{
+  const r=await api(`/api/${slug}/settings`,{method:'PATCH',body:JSON.stringify({bookingWindowDays:+$('sWindow').value,minLeadHours:+$('sLead').value})});
+  const j=await r.json(); $('sMsg').textContent=j.ok?'✅ Ajustes guardados':'❌ '+j.error;
+};
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on')); b.classList.add('on');
+  ['hoy','reservas','bloqueos','ajustes'].forEach(t=>$(t).style.display=t===b.dataset.t?'block':'none');
+});
+</script></body></html>

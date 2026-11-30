@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BARBERX — Reserva tu cita</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:640px;margin:0 auto;padding:16px;background:#111;color:#eee}
+h1{font-size:1.4rem} .card{background:#1c1c1c;border:1px solid #333;border-radius:12px;padding:16px;margin:12px 0}
+button{background:#f5c518;border:0;border-radius:8px;padding:10px 16px;font-weight:700;cursor:pointer}
+select,input{width:100%;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #444;background:#222;color:#eee;box-sizing:border-box}
+.slot{display:inline-block;margin:4px;padding:8px 10px;border:1px solid #555;border-radius:8px;cursor:pointer}
+.slot.sel{background:#f5c518;color:#111} .slot.off{opacity:.35;text-decoration:line-through;cursor:not-allowed}
+.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;text-align:center}
+.cal div{padding:8px;border-radius:8px;cursor:pointer} .cal .sel{background:#f5c518;color:#111}
+.cal .off{opacity:.3;cursor:not-allowed} .cal .today{border:1px solid #f5c518}
+#msg{margin-top:10px;font-weight:700}
+</style></head><body>
+<header style="display:flex;align-items:center;gap:10px"><span style="background:#f5c518;color:#111;font-weight:900;font-size:1.3rem;padding:6px 12px;border-radius:10px;letter-spacing:1px">BARBERX</span><span style="color:#aaa">Reserva tu cita</span></header>
+<h1 id="shopName">Reserva tu cita</h1>
+<p id="shopInfo"></p>
+<div class="card">
+  <label>Servicio <select id="service"></select></label>
+  <label>Barbero <select id="barber"></select></label>
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <button id="prevM">‹ Mes</button><strong id="monthLabel"></strong><button id="nextM">Mes ›</button>
+  </div>
+  <div class="cal" id="cal"></div>
+  <div id="slots"></div>
+  <label>Tu nombre <input id="name" placeholder="Nombre y apellido"></label>
+  <label>WhatsApp <input id="phone" placeholder="10 dígitos"></label>
+  <button id="book">Confirmar reserva</button>
+  <p id="msg"></p>
+</div>
+<p><small>¿Eres el dueño? <a href="/panel.html" style="color:#f5c518">Entrar al panel</a></small></p>
+<script>
+const slug = location.pathname.split('/')[2] || 'axel-prueba';
+let shop, view = new Date(), selDate = null, selSlot = null, avail = null;
+const fmt = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+async function loadShop(){
+  const r = await fetch(`/api/public/${slug}`); const j = await r.json();
+  shop = j.shop; document.getElementById('shopName').textContent = 'Reserva en ' + shop.name;
+  document.getElementById('shopInfo').textContent = `${shop.address} · ${shop.phone} · ${shop.open_time}–${shop.close_time} · Reserva hasta ${shop.booking_window_days} días adelante`;
+  renderCal();
+}
+async function loadAvail(){
+  if(!selDate) return;
+  const r = await fetch(`/api/public/${slug}/availability?date=${selDate}`); const j = await r.json();
+  const svc = document.getElementById('service'), brb = document.getElementById('barber');
+  if(!svc.options.length){
+    j.services.forEach(s=>svc.add(new Option(`${s.name} — $${(s.price_cents/100).toFixed(0)} · ${s.duration_minutes} min`, s.id)));
+    j.barbers.forEach(b=>brb.add(new Option(`${b.name} (${b.specialty})`, b.id)));
+  }
+  avail = j; renderSlots();
+}
+function renderCal(){
+  const y = view.getFullYear(), m = view.getMonth();
+  document.getElementById('monthLabel').textContent = view.toLocaleDateString('es-MX',{month:'long',year:'numeric'});
+  const cal = document.getElementById('cal'); cal.innerHTML = ['D','L','M','X','J','V','S'].map(d=>`<div><b>${d}</b></div>`).join('');
+  const first = new Date(y,m,1).getDay(), days = new Date(y,m+1,0).getDate();
+  for(let i=0;i<first;i++) cal.appendChild(document.createElement('div'));
+  const today = fmt(new Date());
+  for(let d=1;d<=days;d++){
+    const dt = new Date(y,m,d), ds = fmt(dt), el = document.createElement('div');
+    el.textContent = d; if(ds===today) el.classList.add('today');
+    const closed = !shop.open_days.includes(dt.getDay());
+    if(ds<today || closed) el.classList.add('off');
+    else el.onclick = ()=>{ selDate=ds; selSlot=null; renderCal(); loadAvail(); };
+    if(ds===selDate) el.classList.add('sel');
+    cal.appendChild(el);
+  }
+}
+function renderSlots(){
+  const box = document.getElementById('slots'); box.innerHTML = '<p><b>Horarios disponibles</b></p>';
+  const bid = document.getElementById('barber').value;
+  avail.slots.forEach(s=>{
+    const free = avail.free[bid] && avail.free[bid].includes(s);
+    const el = document.createElement('span'); el.className='slot'+(free?'':' off')+(s===selSlot?' sel':''); el.textContent=s;
+    if(free) el.onclick=()=>{selSlot=s; renderSlots();};
+    box.appendChild(el);
+  });
+}
+document.getElementById('prevM').onclick=()=>{view.setMonth(view.getMonth()-1);renderCal();};
+document.getElementById('nextM').onclick=()=>{view.setMonth(view.getMonth()+1);renderCal();};
+document.getElementById('barber').onchange=()=>{selSlot=null; renderSlots();};
+document.getElementById('book').onclick=async()=>{
+  const msg=document.getElementById('msg');
+  if(!selDate||!selSlot){msg.textContent='Elige fecha y hora.';return;}
+  const r=await fetch(`/api/public/${slug}/book`,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({serviceId:+document.getElementById('service').value,barberId:+document.getElementById('barber').value,
+    clientName:document.getElementById('name').value,clientPhone:document.getElementById('phone').value,date:selDate,startTime:selSlot})});
+  const j=await r.json(); msg.textContent=j.ok?`✅ Reserva confirmada: ${selDate} a las ${selSlot}. Te esperamos.`:'❌ '+(j.error||'No se pudo reservar');
+  if(j.ok) loadAvail();
+};
+loadShop();
+</script></body></html>
