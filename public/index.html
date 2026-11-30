@@ -1,101 +1,281 @@
 <!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>BARBERX — Reserva tu cita</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600;700&family=Barlow:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-body{font-family:system-ui,sans-serif;max-width:640px;margin:0 auto;padding:16px;background:#111;color:#eee}
-h1{font-size:1.4rem} .card{background:#1c1c1c;border:1px solid #333;border-radius:12px;padding:16px;margin:12px 0}
-button{background:#f5c518;border:0;border-radius:8px;padding:10px 16px;font-weight:700;cursor:pointer}
-select,input{width:100%;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #444;background:#222;color:#eee;box-sizing:border-box}
-.slot{display:inline-block;margin:4px;padding:8px 10px;border:1px solid #555;border-radius:8px;cursor:pointer}
-.slot.sel{background:#f5c518;color:#111} .slot.off{opacity:.35;text-decoration:line-through;cursor:not-allowed}
-.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;text-align:center}
-.cal div{padding:8px;border-radius:8px;cursor:pointer} .cal .sel{background:#f5c518;color:#111}
-.cal .off{opacity:.3;cursor:not-allowed} .cal .today{border:1px solid #f5c518}
+:root{--bg:#f3ede1;--surface:#fdfaf3;--surface-alt:#eae1cd;--text:#1c1710;--dim:#6f6350;--border:#d8cdb4;--accent:#a86f14;--accent-strong:#8a5a0d;--accent-ink:#fdfaf3;--danger:#7a2e22;--ok:#3f6212;--radius:10px}
+@media (prefers-color-scheme: dark){:root{--bg:#16130f;--surface:#221d17;--surface-alt:#2c261e;--text:#efe9df;--dim:#a89c8a;--border:#3d352a;--accent:#d99a2b;--accent-strong:#e8ab45;--accent-ink:#1c1508;--danger:#e08a7a;--ok:#a3c96b}}
+*{box-sizing:border-box}
+body{font-family:'Barlow',system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;min-height:100vh;font-size:16px;line-height:1.5}
+h1,h2,h3,.display{font-family:'Oswald','Arial Narrow',sans-serif}
+.wrap{max-width:768px;margin:0 auto;padding:16px 16px 24px;width:100%}
+.hero{position:relative;overflow:hidden;border-radius:var(--radius);background:linear-gradient(160deg,#241c10 0%,#6b4a0d 62%,#a86f14 100%);color:#fff;padding:40px 16px 16px;min-height:176px;display:flex;flex-direction:column;justify-content:flex-end}
+.hero::after{content:"";position:absolute;inset:0;background:linear-gradient(to top,rgba(0,0,0,.7),transparent 60%)}
+.hero>*{position:relative;z-index:1}
+.hero h1{font-size:24px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;margin:0;color:#fff}
+.hero p{font-size:14px;color:rgba(255,255,255,.85);margin:4px 0 0}
+.logo{display:inline-block;background:var(--accent);color:var(--accent-ink);font-family:'Oswald',sans-serif;font-weight:700;font-size:20px;letter-spacing:1px;padding:6px 12px;border-radius:var(--radius);margin-bottom:8px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin:16px 0}
+h2.sec{font-size:20px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;margin:0 0 4px}
+h3.step{font-size:18px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;margin:0 0 12px}
+.dim{color:var(--dim);font-size:14px}
+.small{font-size:12px;color:var(--dim)}
+label{font-size:14px;font-weight:600;display:block;margin:6px 0}
+input,select,textarea{width:100%;padding:10px 12px;border-radius:var(--radius);border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:inherit;font-size:16px}
+input:focus,select:focus,textarea:focus{outline:3px solid var(--accent);border-color:var(--accent)}
+button{font-family:'Oswald','Arial Narrow',sans-serif;cursor:pointer;min-height:32px}
+.btn-primary{background:var(--accent);color:var(--accent-ink);border:0;border-radius:var(--radius);padding:10px 16px;font-size:16px;font-weight:600;text-transform:uppercase;letter-spacing:.05em}
+.btn-primary.big{width:100%;padding:12px;font-size:18px}
+.btn-ghost{background:transparent;border:1px solid var(--border);color:var(--text);border-radius:var(--radius);padding:8px 14px;font-size:14px;font-weight:600}
+.btn-ghost:disabled{opacity:.4}
+.svc-grid{display:grid;gap:8px}
+@media(min-width:560px){.svc-grid{grid-template-columns:1fr 1fr}}
+.svc-card{text-align:left;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px;font-family:inherit;color:var(--text)}
+.svc-card.sel{border-color:var(--accent);background:var(--surface-alt)}
+.svc-card .nm{font-weight:600;display:flex;justify-content:space-between;gap:8px}
+.svc-card .pr{font-family:'Oswald',sans-serif;font-size:18px;color:var(--accent-strong);white-space:nowrap}
+.pills{display:flex;flex-wrap:wrap;gap:8px}
+.pill{border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:999px;padding:8px 16px;font-family:inherit;font-weight:600;font-size:16px}
+.pill.sel{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.cal-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px}
+.cal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.cal-head strong{font-family:'Oswald',sans-serif;font-size:18px;font-weight:600;text-transform:capitalize}
+.cal-dow{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;text-align:center;font-size:12px;font-weight:700;text-transform:uppercase;color:var(--dim)}
+.cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.cal-day{min-height:44px;border-radius:var(--radius);border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:'Oswald',sans-serif;font-size:16px;font-weight:600;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:2px}
+.cal-day .dot{width:6px;height:6px;border-radius:50%;background:var(--ok);margin-top:2px}
+.cal-day .lbl{font-size:9px;font-weight:700;text-transform:uppercase;font-family:'Barlow',sans-serif}
+.cal-day.sel{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.cal-day.today{border:2px solid var(--accent)}
+.cal-day.off{opacity:.4;text-decoration:line-through}
+.legend{font-size:12px;color:var(--dim);margin-top:8px}
+.slots{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.slot{border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:var(--radius);padding:8px 12px;font-family:'Oswald',sans-serif;font-size:16px;font-weight:600}
+.slot.sel{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.slot.off{opacity:.35;text-decoration:line-through}
+.waitbox{border:2px dotted var(--accent);border-radius:var(--radius);padding:16px;margin-top:12px;text-align:center}
+.confirm{border:2px solid var(--accent);border-radius:var(--radius);padding:20px;text-align:center;background:var(--surface)}
+.confirm h2{font-size:30px;text-transform:uppercase;margin:0 0 8px}
+.notice{border:1px solid var(--accent);background:var(--surface-alt);border-radius:var(--radius);padding:12px;margin:12px 0;font-size:14px}
 #msg{margin-top:10px;font-weight:700}
+a{color:var(--accent-strong)}
+.space-y>*+*{margin-top:24px}
 </style></head><body>
-<header style="display:flex;align-items:center;gap:10px"><span style="background:#f5c518;color:#111;font-weight:900;font-size:1.3rem;padding:6px 12px;border-radius:10px;letter-spacing:1px">BARBERX</span><span style="color:#aaa">Reserva tu cita</span></header>
-<h1 id="shopName">Reserva tu cita</h1>
-<p id="shopInfo"></p>
-<div class="card">
-  <label>Servicio <select id="service"></select></label>
-  <label>Barbero <select id="barber"></select></label>
-  <div style="display:flex;justify-content:space-between;align-items:center">
-    <button id="prevM">‹ Mes</button><strong id="monthLabel"></strong><button id="nextM">Mes ›</button>
+<div class="wrap space-y">
+  <div class="hero">
+    <div><span class="logo">BARBERX</span></div>
+    <h1 id="shopName">Reserva tu cita</h1>
+    <p id="shopInfo"></p>
   </div>
-  <div class="cal" id="cal"></div>
-  <div id="slots"></div>
-  <label>Tu nombre <input id="name" placeholder="Nombre y apellido"></label>
-  <label>WhatsApp <input id="phone" placeholder="10 dígitos"></label>
-  <button id="book">Confirmar reserva</button>
-  <p id="msg"></p>
+
+  <div id="formBox">
+    <h2 class="sec">Reservar cita</h2>
+    <p class="dim" id="shopHours"></p>
+
+    <section class="card">
+      <h3 class="step">Paso 1 · Servicio</h3>
+      <div class="svc-grid" id="services"><p class="dim">Cargando servicios…</p></div>
+    </section>
+
+    <section class="card">
+      <h3 class="step">Paso 2 · Barbero</h3>
+      <div class="pills" id="barbers"><p class="dim">Cargando barberos…</p></div>
+    </section>
+
+    <section class="card">
+      <h3 class="step">Paso 3 · Día y hora</h3>
+      <p class="dim" id="limitText"></p>
+      <div class="cal-card">
+        <div class="cal-head">
+          <button class="btn-ghost" id="prevM">← Anterior</button>
+          <strong id="monthLabel"></strong>
+          <button class="btn-ghost" id="nextM">Siguiente →</button>
+        </div>
+        <div class="cal-dow"><span>Lun</span><span>Mar</span><span>Mié</span><span>Jue</span><span>Vie</span><span>Sáb</span><span>Dom</span></div>
+        <div class="cal-grid" id="cal"></div>
+        <p class="legend">Punto verde = día con disponibilidad · día tachado = cerrado, bloqueado o sin huecos · marco = hoy · relleno = día elegido.</p>
+      </div>
+      <p style="margin-top:12px"><label for="dateAlt">O elige otra fecha</label><input type="date" id="dateAlt"></p>
+      <p><b id="chosenDay"></b></p>
+      <div class="slots" id="slots"></div>
+      <div class="waitbox" id="noSlot" hidden>
+        <h3 class="step">Sin hueco ese día — lista de espera</h3>
+        <p class="dim">Déjanos tu nombre y WhatsApp y te avisamos si se libera un lugar.</p>
+        <button class="btn-primary" id="joinWait">Unirme a la lista de espera</button>
+        <p id="waitMsg"></p>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3 class="step">Paso 4 · Tus datos</h3>
+      <label for="name">Tu nombre</label>
+      <input id="name" placeholder="Nombre y apellido">
+      <label for="phone">WhatsApp <span class="dim">(opcional)</span></label>
+      <input id="phone" placeholder="10 dígitos" inputmode="tel">
+      <label for="notes">Notas <span class="dim">(opcional)</span></label>
+      <input id="notes" placeholder="Ej. quiero el degradado bajo">
+      <div class="notice" id="policy"></div>
+      <button class="btn-primary big" id="book">Confirmar reserva</button>
+      <p id="msg"></p>
+    </section>
+  </div>
+
+  <div class="confirm" id="confirmCard" hidden>
+    <h2>¡Reserva registrada!</h2>
+    <p id="confirmData"></p>
+    <div class="notice" id="confirmPolicy"></div>
+    <p><button class="btn-primary" id="goPanel">Ver la agenda de hoy</button>
+    <button class="btn-ghost" id="again">Hacer otra reserva</button></p>
+  </div>
+
+  <p><small>¿Eres el dueño? <a href="/panel.html">Entrar al panel</a></small></p>
 </div>
-<p><small>¿Eres el dueño? <a href="/panel.html" style="color:#f5c518">Entrar al panel</a></small></p>
 <script>
 const slug = location.pathname.split('/')[2] || 'axel-prueba';
 let shop, view = new Date(), selDate = null, selSlot = null, avail = null;
+let selService = null, selBarber = null;
+const $ = id => document.getElementById(id);
 const fmt = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const fmtShort = ds => { const d = new Date(ds + 'T12:00:00'); return d.toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric', month: 'short' }).replace('.', ''); };
+const money = c => '$' + (c / 100).toFixed(0);
+const todayStr = () => fmt(new Date());
+function maxDateStr(){ const m = new Date(); m.setDate(m.getDate() + (shop ? shop.booking_window_days : 90)); return fmt(m); }
+
 async function loadShop(){
   const r = await fetch(`/api/public/${slug}`); const j = await r.json();
-  shop = j.shop; document.getElementById('shopName').textContent = 'Reserva en ' + shop.name;
-  document.getElementById('shopInfo').textContent = `${shop.address} · ${shop.phone} · ${shop.open_time}–${shop.close_time} · Reserva hasta ${shop.booking_window_days} días adelante`;
+  if(!j.ok){ $('shopName').textContent = 'Barbería no encontrada'; return; }
+  shop = j.shop;
+  $('shopName').textContent = 'Reserva en ' + shop.name;
+  $('shopInfo').textContent = `${shop.address} · ${shop.phone}`;
+  $('shopHours').textContent = `${shop.name} · ${shop.open_time} a ${shop.close_time}`;
+  $('limitText').textContent = `Puedes reservar desde hoy hasta ${fmtShort(maxDateStr())} (${shop.booking_window_days} días adelante). Usa las flechas del calendario para cambiar de mes.`;
+  $('policy').textContent = shop.deposit_percent > 0 ? `Anticipo del ${shop.deposit_percent}%. Cancelación gratis hasta ${shop.cancellation_hours} h antes.` : `Sin anticipo. Cancelación gratis hasta ${shop.cancellation_hours} h antes.`;
   if(!selDate){
     const d = new Date();
-    for(let i=0;i<7;i++){
-      if(shop.open_days.includes(d.getDay()) && fmt(d) >= fmt(new Date())){ selDate = fmt(d); break; }
-      d.setDate(d.getDate()+1);
+    for(let i = 0; i < 7; i++){
+      if(shop.open_days.includes(d.getDay()) && fmt(d) >= todayStr()){ selDate = fmt(d); break; }
+      d.setDate(d.getDate() + 1);
     }
   }
   renderCal();
-  if(selDate) loadAvail();
+  await loadAvail();
 }
+
 async function loadAvail(){
   if(!selDate) return;
   const r = await fetch(`/api/public/${slug}/availability?date=${selDate}`); const j = await r.json();
-  const svc = document.getElementById('service'), brb = document.getElementById('barber');
-  if(!svc.options.length){
-    j.services.forEach(s=>svc.add(new Option(`${s.name} — $${(s.price_cents/100).toFixed(0)} · ${s.duration_minutes} min`, s.id)));
-    j.barbers.forEach(b=>brb.add(new Option(`${b.name} (${b.specialty})`, b.id)));
-  }
-  avail = j; renderSlots();
+  if(!j.ok){ $('msg').textContent = '❌ ' + (j.error || 'No se pudo cargar la disponibilidad'); return; }
+  avail = j;
+  if(!selService && j.services.length) selService = j.services[0].id;
+  if(!selBarber && j.barbers.length) selBarber = j.barbers[0].id;
+  renderServices(j.services);
+  renderBarbers(j.barbers);
+  renderSlots();
+  $('chosenDay').textContent = 'Día elegido: ' + fmtShort(selDate);
+}
+
+function renderServices(list){
+  $('services').innerHTML = '';
+  list.forEach(s => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'svc-card' + (s.id === selService ? ' sel' : '');
+    b.innerHTML = `<span class="nm"><span>${s.name}</span><span class="pr">${money(s.price_cents)}</span></span><span class="dim" style="font-size:14px">${s.duration_minutes} min${s.description ? ' · ' + s.description : ''}</span>`;
+    b.onclick = () => { selService = s.id; renderServices(list); };
+    $('services').appendChild(b);
+  });
+}
+function renderBarbers(list){
+  $('barbers').innerHTML = '';
+  list.forEach(b => {
+    const el = document.createElement('button');
+    el.type = 'button'; el.className = 'pill' + (b.id === selBarber ? ' sel' : '');
+    el.textContent = b.name + (b.specialty ? ` (${b.specialty})` : '');
+    el.onclick = () => { selBarber = b.id; selSlot = null; renderBarbers(list); renderSlots(); };
+    $('barbers').appendChild(el);
+  });
 }
 function renderCal(){
   const y = view.getFullYear(), m = view.getMonth();
-  document.getElementById('monthLabel').textContent = view.toLocaleDateString('es-MX',{month:'long',year:'numeric'});
-  const cal = document.getElementById('cal'); cal.innerHTML = ['D','L','M','X','J','V','S'].map(d=>`<div><b>${d}</b></div>`).join('');
-  const first = new Date(y,m,1).getDay(), days = new Date(y,m+1,0).getDate();
-  for(let i=0;i<first;i++) cal.appendChild(document.createElement('div'));
-  const today = fmt(new Date());
-  for(let d=1;d<=days;d++){
-    const dt = new Date(y,m,d), ds = fmt(dt), el = document.createElement('div');
-    el.textContent = d; if(ds===today) el.classList.add('today');
-    const closed = !shop.open_days.includes(dt.getDay());
-    if(ds<today || closed) el.classList.add('off');
-    else el.onclick = ()=>{ selDate=ds; selSlot=null; renderCal(); loadAvail(); };
-    if(ds===selDate) el.classList.add('sel');
+  $('monthLabel').textContent = view.toLocaleDateString('es-MX', { month: 'long', year: 'numeric' });
+  const cal = $('cal'); cal.innerHTML = '';
+  const first = new Date(y, m, 1);
+  let lead = (first.getDay() + 6) % 7; // lunes primero
+  for(let i = 0; i < lead; i++) cal.appendChild(document.createElement('div'));
+  const days = new Date(y, m + 1, 0).getDate();
+  const today = todayStr(), maxD = maxDateStr();
+  for(let d = 1; d <= days; d++){
+    const dt = new Date(y, m, d), ds = fmt(dt);
+    const el = document.createElement('button'); el.type = 'button';
+    el.className = 'cal-day';
+    const closed = shop ? !shop.open_days.includes(dt.getDay()) : false;
+    const past = ds < today, tooFar = ds > maxD;
+    let lbl = '';
+    if(past) lbl = 'pasado'; else if(tooFar) lbl = 'aún no'; else if(closed) lbl = 'cerrado';
+    if(past || tooFar || closed) el.classList.add('off');
+    if(ds === today) el.classList.add('today');
+    if(ds === selDate) el.classList.add('sel');
+    el.innerHTML = `${d}${ds === today ? '<span class="lbl">Hoy</span>' : (lbl ? `<span class="lbl">${lbl}</span>` : '<span class="dot"></span>')}`;
+    if(!past && !tooFar && !closed) el.onclick = () => { selDate = ds; selSlot = null; renderCal(); loadAvail(); };
     cal.appendChild(el);
   }
+  const firstAllowed = new Date(today + 'T12:00:00');
+  $('prevM').disabled = (y === firstAllowed.getFullYear() && m === firstAllowed.getMonth());
+  const maxDt = new Date(maxD + 'T12:00:00');
+  $('nextM').disabled = (y === maxDt.getFullYear() && m === maxDt.getMonth());
 }
 function renderSlots(){
-  const box = document.getElementById('slots'); box.innerHTML = '<p><b>Horarios disponibles</b></p>';
-  const bid = document.getElementById('barber').value;
-  avail.slots.forEach(s=>{
-    const free = avail.free[bid] && avail.free[bid].includes(s);
-    const el = document.createElement('span'); el.className='slot'+(free?'':' off')+(s===selSlot?' sel':''); el.textContent=s;
-    if(free) el.onclick=()=>{selSlot=s; renderSlots();};
+  const box = $('slots'); box.innerHTML = '';
+  if(!avail) return;
+  const freeFor = avail.free[selBarber] || [];
+  let anyFree = false;
+  avail.slots.forEach(s => {
+    const free = freeFor.includes(s);
+    if(free) anyFree = true;
+    const el = document.createElement('button'); el.type = 'button';
+    el.className = 'slot' + (free ? '' : ' off') + (s === selSlot ? ' sel' : '');
+    el.textContent = s;
+    if(free) el.onclick = () => { selSlot = s; renderSlots(); };
     box.appendChild(el);
   });
+  $('noSlot').hidden = anyFree;
+  if(!avail.slots.length){ box.innerHTML = '<p class="dim">Sin horarios ese día.</p>'; $('noSlot').hidden = false; }
 }
-document.getElementById('prevM').onclick=()=>{view.setMonth(view.getMonth()-1);renderCal();};
-document.getElementById('nextM').onclick=()=>{view.setMonth(view.getMonth()+1);renderCal();};
-document.getElementById('barber').onchange=()=>{selSlot=null; renderSlots();};
-document.getElementById('book').onclick=async()=>{
-  const msg=document.getElementById('msg');
-  if(!selDate||!selSlot){msg.textContent='Elige fecha y hora.';return;}
-  const r=await fetch(`/api/public/${slug}/book`,{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({serviceId:+document.getElementById('service').value,barberId:+document.getElementById('barber').value,
-    clientName:document.getElementById('name').value,clientPhone:document.getElementById('phone').value,date:selDate,startTime:selSlot})});
-  const j=await r.json(); msg.textContent=j.ok?`✅ Reserva confirmada: ${selDate} a las ${selSlot}. Te esperamos.`:'❌ '+(j.error||'No se pudo reservar');
-  if(j.ok) loadAvail();
+$('prevM').onclick = () => { view.setMonth(view.getMonth() - 1); renderCal(); };
+$('nextM').onclick = () => { view.setMonth(view.getMonth() + 1); renderCal(); };
+$('dateAlt').onchange = e => {
+  const v = e.target.value;
+  if(!v) return;
+  if(v < todayStr() || v > maxDateStr()){ $('msg').textContent = '❌ Esa fecha no está disponible.'; return; }
+  selDate = v; selSlot = null; view = new Date(v + 'T12:00:00'); renderCal(); loadAvail();
 };
+$('joinWait').onclick = async () => {
+  const name = $('name').value.trim(), phone = $('phone').value.trim();
+  if(!name || !phone){ $('waitMsg').textContent = 'Pon tu nombre y tu WhatsApp en el paso 4 para avisarte.'; return; }
+  const r = await fetch(`/api/${slug}/waitlist`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientName: name, clientPhone: phone, date: selDate, serviceId: selService, barberId: selBarber }) });
+  const j = await r.json();
+  $('waitMsg').textContent = j.ok ? '✅ Ya estás en la lista de espera. Te avisamos si se libera un lugar.' : '❌ ' + (j.error || 'No se pudo unirte.');
+};
+$('book').onclick = async () => {
+  const msg = $('msg');
+  if(!selDate || !selSlot){ msg.textContent = 'Elige fecha y hora.'; return; }
+  if(!selService || !selBarber){ msg.textContent = 'Elige servicio y barbero.'; return; }
+  const name = $('name').value.trim();
+  if(!name){ msg.textContent = 'Pon tu nombre para reservar.'; return; }
+  const r = await fetch(`/api/public/${slug}/book`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ serviceId: selService, barberId: selBarber, clientName: name, clientPhone: $('phone').value.trim(), date: selDate, startTime: selSlot, notes: $('notes').value.trim() }) });
+  const j = await r.json();
+  if(!j.ok){ msg.textContent = '❌ ' + (j.error || 'No se pudo reservar'); return; }
+  const svc = avail.services.find(s => s.id === selService) || {};
+  const brb = avail.barbers.find(b => b.id === selBarber) || {};
+  $('confirmData').innerHTML = `<b>${fmtShort(selDate)} a las ${selSlot}</b><br>${svc.name || ''} con ${brb.name || ''} · ${money(svc.price_cents || 0)}<br>${name}`;
+  $('confirmPolicy').textContent = $('policy').textContent;
+  $('formBox').style.display = 'none';
+  $('confirmCard').hidden = false;
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+};
+$('goPanel').onclick = () => { location.href = '/panel.html'; };
+$('again').onclick = () => { location.reload(); };
 loadShop();
 </script></body></html>

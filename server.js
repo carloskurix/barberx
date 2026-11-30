@@ -90,6 +90,10 @@ CREATE TABLE IF NOT EXISTS waitlist (
   service_id INTEGER, barber_id INTEGER, status TEXT NOT NULL DEFAULT 'esperando',
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reminder_marks (
+  booking_id INTEGER NOT NULL, kind TEXT NOT NULL, sent_at TEXT NOT NULL,
+  UNIQUE (booking_id, kind)
+);
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
   user_id INTEGER, action TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT NOT NULL
@@ -317,6 +321,7 @@ app.get('/api/:slug/shop', auth, (req, res) => {
     packages: all('SELECT * FROM packages WHERE shop_id=?'),
     waitlist: all('SELECT * FROM waitlist WHERE shop_id=?'),
     payments: all('SELECT * FROM payments WHERE shop_id=?'),
+    remindersSent: db.prepare('SELECT booking_id, kind FROM reminder_marks').all(),
     users: req.user.role === 'dueno' ? all('SELECT id,username,display_name,phone,role,barber_id,active,created_at FROM users WHERE shop_id=?') : [],
   });
 });
@@ -388,6 +393,26 @@ app.post('/api/:slug/payments', auth, requireRole('dueno', 'barbero'), (req, res
   res.json({ ok: true });
 });
 
+// Lista de espera: cambiar estado (avisado / reservado / cancelado)
+app.patch('/api/:slug/waitlist/:id', auth, requireRole('dueno', 'barbero'), (req, res) => {
+  const shop = shopBySlug(req.params.slug);
+  const { status } = req.body || {};
+  if (!['esperando', 'avisado', 'reservado', 'cancelado'].includes(status)) return res.status(400).json({ ok: false, error: 'Estado inválido' });
+  db.prepare('UPDATE waitlist SET status=? WHERE id=? AND shop_id=?').run(status, req.params.id, shop.id);
+  res.json({ ok: true });
+});
+
+// Recordatorios: marcar un recordatorio (24h / 1h) como enviado
+app.post('/api/:slug/reminders', auth, requireRole('dueno', 'barbero'), (req, res) => {
+  const shop = shopBySlug(req.params.slug);
+  const { bookingId, kind } = req.body || {};
+  if (!['24h', '1h'].includes(kind)) return res.status(400).json({ ok: false, error: 'Tipo inválido' });
+  const b = db.prepare('SELECT * FROM bookings WHERE id=? AND shop_id=?').get(bookingId, shop.id);
+  if (!b) return res.status(404).json({ ok: false, error: 'Reserva no encontrada' });
+  db.prepare('INSERT OR IGNORE INTO reminder_marks (booking_id, kind, sent_at) VALUES (?,?,?)').run(bookingId, kind, nowIso());
+  res.json({ ok: true });
+});
+
 // Lista de espera
 app.post('/api/:slug/waitlist', (req, res) => {
   const shop = shopBySlug(req.params.slug);
@@ -414,11 +439,35 @@ app.post('/api/:slug/services', auth, requireRole('dueno'), (req, res) => {
   const r = db.prepare('INSERT INTO services (shop_id,name,description,price_cents,duration_minutes) VALUES (?,?,?,?,?)').run(shop.id, name, description || '', priceCents, durationMinutes);
   res.json({ ok: true, id: Number(r.lastInsertRowid) });
 });
+app.patch('/api/:slug/services/:id', auth, requireRole('dueno'), (req, res) => {
+  const shop = shopBySlug(req.params.slug);
+  const { name, description, priceCents, durationMinutes } = req.body || {};
+  db.prepare('UPDATE services SET name=COALESCE(?,?,name), description=COALESCE(?,?,description), price_cents=COALESCE(?,?,price_cents), duration_minutes=COALESCE(?,?,duration_minutes) WHERE id=? AND shop_id=?')
+    .run(name ?? null, name ?? null, description ?? null, description ?? null, priceCents ?? null, priceCents ?? null, durationMinutes ?? null, durationMinutes ?? null, req.params.id, shop.id);
+  res.json({ ok: true });
+});
+app.delete('/api/:slug/services/:id', auth, requireRole('dueno'), (req, res) => {
+  const shop = shopBySlug(req.params.slug);
+  db.prepare('UPDATE services SET active=0 WHERE id=? AND shop_id=?').run(req.params.id, shop.id);
+  res.json({ ok: true });
+});
 app.post('/api/:slug/barbers', auth, requireRole('dueno'), (req, res) => {
   const shop = shopBySlug(req.params.slug);
   const { name, specialty } = req.body || {};
   const r = db.prepare('INSERT INTO barbers (shop_id,name,specialty) VALUES (?,?,?)').run(shop.id, name, specialty || '');
   res.json({ ok: true, id: Number(r.lastInsertRowid) });
+});
+app.patch('/api/:slug/barbers/:id', auth, requireRole('dueno'), (req, res) => {
+  const shop = shopBySlug(req.params.slug);
+  const { name, specialty } = req.body || {};
+  db.prepare('UPDATE barbers SET name=COALESCE(?,?,name), specialty=COALESCE(?,?,specialty) WHERE id=? AND shop_id=?')
+    .run(name ?? null, name ?? null, specialty ?? null, specialty ?? null, req.params.id, shop.id);
+  res.json({ ok: true });
+});
+app.delete('/api/:slug/barbers/:id', auth, requireRole('dueno'), (req, res) => {
+  const shop = shopBySlug(req.params.slug);
+  db.prepare('UPDATE barbers SET active=0 WHERE id=? AND shop_id=?').run(req.params.id, shop.id);
+  res.json({ ok: true });
 });
 app.post('/api/:slug/users', auth, requireRole('dueno'), (req, res) => {
   const shop = shopBySlug(req.params.slug);
