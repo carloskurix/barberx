@@ -2,9 +2,14 @@
 # Uso: en Render, New > Blueprint, conecta el repo GitHub con este archivo.
 # No crea nada por sí solo: Axel debe conectar su cuenta de Render + repo.
 # Plan free: 750 h/mes, se duerme a los 15 min sin tráfico, ~1 min para despertar.
-# Sin tarjeta. La base SQLite vive en el disco efímero del servicio free:
-# SE PUEDE PERDER en cada redeploy/reinicio -> exportar respaldo CSV
-# con GET /api/:slug/export antes de redesplegar (ver README).
+# Sin tarjeta.
+#
+# BASE DE DATOS: Supabase Postgres (gratis), NO SQLite en Render.
+# La base vive en Supabase, así que YA NO se pierde al redeployar ni al
+# dormirse el servicio: usuarios, contraseñas, reservas y bloqueos se quedan.
+# DATABASE_URL se pone a mano en Render (sync: false = Render no la genera,
+# Axel la pega desde Supabase). Sin DATABASE_URL el servidor usaría SQLite
+# local, que en Render free sí se pierde: no desplegar sin DATABASE_URL.
 services:
   - type: web
     name: barberx
@@ -20,7 +25,8 @@ services:
         value: production
       - key: JWT_SECRET
         generateValue: true
+      - key: DATABASE_URL
+        sync: false
       # PORT lo fija Render automáticamente; no se define aquí.
-      # DB_PATH no se define en free: usa ./data/barberia.db (efímero).
-      # Para producción, cambiar plan a Starter ($7/mes) y usar
-      # Postgres pago ($6/mes + $0.30/GB) o Persistent Disk ($0.25/GB-mes).
+      # DB_PATH ya no se usa en producción: solo para pruebas locales
+      # con SQLite cuando no hay DATABASE_URL.

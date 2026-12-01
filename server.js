@@ -1,27 +1,97 @@
 // BARBERX — App para Barbería, reconstrucción independiente lista para la nube.
-// Stack: Node 22+ / Express / SQLite (node:sqlite, sin dependencias nativas).
+// Stack: Node 22+ / Express / Postgres (Supabase, gratis) en producción,
+// con SQLite (node:sqlite) como respaldo local cuando no hay DATABASE_URL.
 // Un solo código, datos separados por barbería (multi-tenant por shop_id):
 // una actualización del código llega a todas las barberías a la vez.
 // NO depende de Muse. Sin pagos en línea ni WhatsApp automático (ver README).
+//
+// Base de datos:
+// - Si existe DATABASE_URL -> Postgres (Supabase). La base vive en Supabase,
+//   así que YA NO se pierde al redeployar ni al dormirse el servicio en
+//   Render free. Supabase exige SSL; el driver `pg` se conecta con SSL.
+// - Si NO existe DATABASE_URL -> SQLite local en ./data/barberia.db,
+//   como antes, solo para pruebas locales. El servidor lo avisa en el log.
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-only-change-me';
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'barberia.db');
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-const db = new DatabaseSync(DB_PATH);
+const USE_PG = !!process.env.DATABASE_URL;
+
+// ---------- Capa de datos (misma API para Postgres y SQLite) ----------
+// get(sql, ...params) -> una fila o undefined
+// all(sql, ...params) -> array de filas
+// run(sql, ...params) -> { id, changes } (id = id insertado, si lo hay)
+// exec(sql)           -> ejecuta DDL (varias sentencias)
+let db;
+if (USE_PG) {
+  const { Pool } = require('pg');
+  const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    // Supabase exige SSL. rejectUnauthorized:false acepta su certificado.
+    ssl: { rejectUnauthorized: false },
+    max: 5,
+  });
+  pool.on('error', (e) => console.error('Error de conexión Postgres:', e.message));
+  // ? -> $1, $2... (pg no acepta ?). INSERT OR IGNORE -> ON CONFLICT DO NOTHING.
+  const toPg = (sql) => {
+    let i = 0;
+    let out = sql.replace(/\?/g, () => '$' + (++i));
+    out = out.replace(/INSERT OR IGNORE INTO/i, 'INSERT INTO');
+    return out;
+  };
+  db = {
+    kind: 'postgres',
+    // El DDL se ejecuta sentencia por sentencia: así funciona igual con
+    // Supabase (que acepta varias) y con motores compatibles más simples.
+    async exec(sql) {
+      for (const stmt of sql.split(';')) {
+        const s = stmt.trim();
+        if (s) await pool.query(s);
+      }
+    },
+    async get(sql, ...p) { const r = await pool.query(toPg(sql), p); return r.rows[0]; },
+    async all(sql, ...p) { const r = await pool.query(toPg(sql), p); return r.rows; },
+    async run(sql, ...p) {
+      let q = toPg(sql);
+      const isInsert = /^\s*INSERT\s+INTO/i.test(q);
+      const isReminder = /reminder_marks/i.test(q);
+      if (isInsert && isReminder) q += ' ON CONFLICT DO NOTHING';
+      else if (isInsert && !/RETURNING/i.test(q)) q += ' RETURNING id';
+      const r = await pool.query(q, p);
+      return { id: r.rows && r.rows[0] ? Number(r.rows[0].id) : undefined, changes: r.rowCount };
+    },
+    async ping() { await pool.query('SELECT 1'); },
+  };
+} else {
+  const { DatabaseSync } = require('node:sqlite');
+  const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'barberia.db');
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+  const sdb = new DatabaseSync(DB_PATH);
+  db = {
+    kind: 'sqlite',
+    async exec(sql) { sdb.exec(sql); },
+    async get(sql, ...p) { return sdb.prepare(sql).get(...p); },
+    async all(sql, ...p) { return sdb.prepare(sql).all(...p); },
+    async run(sql, ...p) {
+      const r = sdb.prepare(sql).run(...p);
+      return { id: r.lastInsertRowid !== undefined ? Number(r.lastInsertRowid) : undefined, changes: r.changes };
+    },
+    async ping() { sdb.prepare('SELECT 1').get(); },
+  };
+}
 
 // ---------- Esquema ----------
-db.exec(`
-PRAGMA foreign_keys = ON;
+// Mismas tablas en los dos motores. La única diferencia es el id:
+// SQLite: INTEGER PRIMARY KEY AUTOINCREMENT — Postgres: SERIAL PRIMARY KEY.
+// CAST(COUNT(*) AS INTEGER) se usa en los conteos para que Postgres no
+// devuelva el total como texto (bigint).
+const SCHEMA_COMMON = `
 CREATE TABLE IF NOT EXISTS shops (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
   slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL, phone TEXT DEFAULT '',
   address TEXT DEFAULT '', open_days TEXT NOT NULL DEFAULT '[1,2,3,4,5,6]',
   open_time TEXT NOT NULL DEFAULT '09:00', close_time TEXT NOT NULL DEFAULT '20:00',
@@ -30,7 +100,7 @@ CREATE TABLE IF NOT EXISTS shops (
   cancellation_hours INTEGER NOT NULL DEFAULT 24, created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   username TEXT NOT NULL, display_name TEXT NOT NULL, phone TEXT DEFAULT '',
   role TEXT NOT NULL CHECK (role IN ('dueno','barbero','cliente')),
   barber_id INTEGER, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
@@ -38,16 +108,16 @@ CREATE TABLE IF NOT EXISTS users (
   created_at TEXT NOT NULL, UNIQUE (shop_id, username)
 );
 CREATE TABLE IF NOT EXISTS services (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   name TEXT NOT NULL, description TEXT DEFAULT '', price_cents INTEGER NOT NULL,
   duration_minutes INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS barbers (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   name TEXT NOT NULL, specialty TEXT DEFAULT '', active INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS bookings (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   service_id INTEGER NOT NULL, barber_id INTEGER NOT NULL,
   client_name TEXT NOT NULL, client_phone TEXT DEFAULT '', user_id INTEGER,
   date TEXT NOT NULL, start_time TEXT NOT NULL, duration_minutes INTEGER NOT NULL,
@@ -55,37 +125,37 @@ CREATE TABLE IF NOT EXISTS bookings (
   notes TEXT DEFAULT '', created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS schedule_blocks (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   barber_id INTEGER, date TEXT DEFAULT '', weekday INTEGER,
   start_time TEXT DEFAULT '', end_time TEXT DEFAULT '', reason TEXT DEFAULT '',
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS payments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   booking_id INTEGER NOT NULL, kind TEXT NOT NULL, method TEXT NOT NULL,
   amount_cents INTEGER NOT NULL, tip_cents INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS products (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   name TEXT NOT NULL, price_cents INTEGER NOT NULL, stock INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS product_sales (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   product_id INTEGER NOT NULL, qty INTEGER NOT NULL, total_cents INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS packages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   name TEXT NOT NULL, price_cents INTEGER NOT NULL, sessions INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS client_packages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   client_name TEXT NOT NULL, package_id INTEGER NOT NULL, sessions_left INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS waitlist (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   client_name TEXT NOT NULL, client_phone TEXT DEFAULT '', date TEXT NOT NULL,
   service_id INTEGER, barber_id INTEGER, status TEXT NOT NULL DEFAULT 'esperando',
   created_at TEXT NOT NULL
@@ -95,10 +165,20 @@ CREATE TABLE IF NOT EXISTS reminder_marks (
   UNIQUE (booking_id, kind)
 );
 CREATE TABLE IF NOT EXISTS audit_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL REFERENCES shops(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
   user_id INTEGER, action TEXT NOT NULL, detail TEXT DEFAULT '', created_at TEXT NOT NULL
 );
-`);
+`;
+async function initSchema() {
+  // Cada tabla necesita su id como primera columna; se construye el DDL
+  // anteponiendo la definición de id a cada CREATE TABLE del esquema común.
+  const idDef = USE_PG ? 'id SERIAL PRIMARY KEY, ' : 'id INTEGER PRIMARY KEY AUTOINCREMENT, ';
+  const ddl = SCHEMA_COMMON.replace(
+    /CREATE TABLE IF NOT EXISTS (\w+) \(\n/g,
+    (m, t) => `CREATE TABLE IF NOT EXISTS ${t} (\n  ${idDef}`
+  );
+  await db.exec(USE_PG ? ddl : 'PRAGMA foreign_keys = ON;\n' + ddl);
+}
 
 const nowIso = () => new Date().toISOString();
 const money = (cents) => (cents / 100).toFixed(2);
@@ -107,39 +187,40 @@ const money = (cents) => (cents / 100).toFixed(2);
 // Barbería Axel (Prueba), Lun-Sáb 09:00-20:00, slot 30 min, ventana 90 días.
 // 5 servicios y 3 barberos de prueba. Sin reservas reales: la copia nace vacía
 // de citas, como debe ser para un barbero cliente nuevo.
-function seed() {
-  const n = db.prepare('SELECT COUNT(*) c FROM shops').get().c;
-  if (n > 0) return;
-  const ins = db.prepare(`INSERT INTO shops (slug,name,phone,address,open_days,open_time,close_time,
+async function seed() {
+  const row = await db.get('SELECT CAST(COUNT(*) AS INTEGER) AS c FROM shops');
+  if (row && row.c > 0) return;
+  const r = await db.run(`INSERT INTO shops (slug,name,phone,address,open_days,open_time,close_time,
     slot_minutes,booking_window_days,min_lead_hours,deposit_percent,cancellation_hours,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-  const r = ins.run('axel-prueba', 'Barbería Axel (Prueba)', '+52 55 1234 5678',
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    'axel-prueba', 'Barbería Axel (Prueba)', '+52 55 1234 5678',
     'Av. Prueba 123, Ciudad de México', '[1,2,3,4,5,6]', '09:00', '20:00', 30, 90, 0, 0, 24, nowIso());
-  const shopId = Number(r.lastInsertRowid);
-  const svc = db.prepare('INSERT INTO services (shop_id,name,description,price_cents,duration_minutes) VALUES (?,?,?,?,?)');
-  svc.run(shopId, 'Barba y perfilado', 'Perfilado, navaja y aceite para barba.', 12000, 30);
-  svc.run(shopId, 'Fade / Degradado', 'Degradado preciso, ideal para un look moderno.', 20000, 40);
-  svc.run(shopId, 'Corte + Barba', 'Corte completo más arreglo y perfilado de barba.', 25000, 45);
-  svc.run(shopId, 'Corte clásico', 'Corte tradicional con tijera y máquina, acabado limpio.', 18000, 30);
-  svc.run(shopId, 'Corte niño', 'Corte para niños, con paciencia y estilo.', 15000, 30);
-  const brb = db.prepare('INSERT INTO barbers (shop_id,name,specialty) VALUES (?,?,?)');
-  brb.run(shopId, 'Carlos', 'Fade y degradados');
-  brb.run(shopId, 'Luis', 'Corte clásico');
-  brb.run(shopId, 'Diego', 'Barba y perfilado');
+  const shopId = Number(r.id);
+  const svc = async (name, desc, price, dur) =>
+    db.run('INSERT INTO services (shop_id,name,description,price_cents,duration_minutes) VALUES (?,?,?,?,?)', shopId, name, desc, price, dur);
+  await svc('Barba y perfilado', 'Perfilado, navaja y aceite para barba.', 12000, 30);
+  await svc('Fade / Degradado', 'Degradado preciso, ideal para un look moderno.', 20000, 40);
+  await svc('Corte + Barba', 'Corte completo más arreglo y perfilado de barba.', 25000, 45);
+  await svc('Corte clásico', 'Corte tradicional con tijera y máquina, acabado limpio.', 18000, 30);
+  await svc('Corte niño', 'Corte para niños, con paciencia y estilo.', 15000, 30);
+  const brb = async (name, spec) =>
+    db.run('INSERT INTO barbers (shop_id,name,specialty) VALUES (?,?,?)', shopId, name, spec);
+  await brb('Carlos', 'Fade y degradados');
+  await brb('Luis', 'Corte clásico');
+  await brb('Diego', 'Barba y perfilado');
   console.log('Seed: barbería de prueba creada (slug axel-prueba). Crea el dueño con POST /api/setup');
 }
-seed();
 
 // ---------- Utilidades ----------
-function shopBySlug(slug) {
-  return db.prepare('SELECT * FROM shops WHERE slug=?').get(slug) || null;
+async function shopBySlug(slug) {
+  return (await db.get('SELECT * FROM shops WHERE slug=?', slug)) || null;
 }
 function shopPublic(s) {
   return { ...s, open_days: JSON.parse(s.open_days) };
 }
-function audit(shopId, userId, action, detail = '') {
-  db.prepare('INSERT INTO audit_log (shop_id,user_id,action,detail,created_at) VALUES (?,?,?,?,?)')
-    .run(shopId, userId, action, detail, nowIso());
+async function audit(shopId, userId, action, detail = '') {
+  await db.run('INSERT INTO audit_log (shop_id,user_id,action,detail,created_at) VALUES (?,?,?,?,?)',
+    shopId, userId, action, detail, nowIso());
 }
 function toMin(t) { const [h, m] = t.split(':').map(Number); return h * 60 + m; }
 function overlaps(aStart, aEnd, bStart, bEnd) { return aStart < bEnd && bStart < aEnd; }
@@ -157,10 +238,10 @@ function blockCovers(b, date, barberId, startMin, endMin) {
   if (!b.start_time && !b.end_time) return true; // día completo
   return overlaps(startMin, endMin, toMin(b.start_time), toMin(b.end_time));
 }
-function slotFree(shop, date, barberId, startMin, endMin) {
-  const blocks = db.prepare('SELECT * FROM schedule_blocks WHERE shop_id=?').all(shop.id);
+async function slotFree(shop, date, barberId, startMin, endMin) {
+  const blocks = await db.all('SELECT * FROM schedule_blocks WHERE shop_id=?', shop.id);
   for (const b of blocks) if (blockCovers(b, date, barberId, startMin, endMin)) return { ok: false, reason: `Horario bloqueado${b.reason ? ' (' + b.reason + ')' : ''}` };
-  const busy = db.prepare(`SELECT * FROM bookings WHERE shop_id=? AND barber_id=? AND date=? AND status NOT IN ('cancelada','no_llego')`).all(shop.id, barberId, date);
+  const busy = await db.all(`SELECT * FROM bookings WHERE shop_id=? AND barber_id=? AND date=? AND status NOT IN ('cancelada','no_llego')`, shop.id, barberId, date);
   for (const bk of busy) {
     const s = toMin(bk.start_time), e = s + bk.duration_minutes;
     if (overlaps(startMin, endMin, s, e)) return { ok: false, reason: 'Esa hora ya está ocupada' };
@@ -183,9 +264,9 @@ function validateBookingDate(shop, date, startTime) {
   }
   return null;
 }
-function availability(shop, date) {
-  const services = db.prepare('SELECT * FROM services WHERE shop_id=? AND active=1').all(shop.id);
-  const barbers = db.prepare('SELECT * FROM barbers WHERE shop_id=? AND active=1').all(shop.id);
+async function availability(shop, date) {
+  const services = await db.all('SELECT * FROM services WHERE shop_id=? AND active=1', shop.id);
+  const barbers = await db.all('SELECT * FROM barbers WHERE shop_id=? AND active=1', shop.id);
   const slots = [];
   const start = toMin(shop.open_time), end = toMin(shop.close_time);
   for (let t = start; t + shop.slot_minutes <= end; t += shop.slot_minutes) {
@@ -195,10 +276,11 @@ function availability(shop, date) {
   // Por cada barbero y hora, marca si está libre (sin citas ni bloqueos).
   const free = {};
   for (const b of barbers) {
-    free[b.id] = slots.filter((s) => {
-      const f = slotFree(shop, date, b.id, toMin(s), toMin(s) + shop.slot_minutes);
-      return f.ok;
-    });
+    free[b.id] = [];
+    for (const s of slots) {
+      const f = await slotFree(shop, date, b.id, toMin(s), toMin(s) + shop.slot_minutes);
+      if (f.ok) free[b.id].push(s);
+    }
   }
   return { date, services, barbers, slots, free };
 }
@@ -218,290 +300,292 @@ function auth(req, res, next) {
 function requireRole(...roles) {
   return (req, res, next) => (roles.includes(req.user.role) ? next() : res.status(403).json({ ok: false, error: 'Sin permiso' }));
 }
-function shopOf(req) { return shopBySlug(req.params.slug) || shopBySlug(req.body.slug) || null; }
+// Envoltorio para rutas async: un error de base de datos responde 500 en
+// español en vez de dejar la petición colgada.
+const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 // ----- Setup: primera cuenta de dueño (solo si la barbería no tiene usuarios) -----
-app.post('/api/setup', (req, res) => {
+app.post('/api/setup', ah(async (req, res) => {
   const { slug, username, password, displayName } = req.body || {};
-  const shop = shopBySlug(slug);
+  const shop = await shopBySlug(slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
-  const count = db.prepare('SELECT COUNT(*) c FROM users WHERE shop_id=?').get(shop.id).c;
-  if (count > 0) return res.status(400).json({ ok: false, error: 'Ya existe una cuenta de dueño' });
+  const count = await db.get('SELECT CAST(COUNT(*) AS INTEGER) AS c FROM users WHERE shop_id=?', shop.id);
+  if (count.c > 0) return res.status(400).json({ ok: false, error: 'Ya existe una cuenta de dueño' });
   if (!username || !password || password.length < 6) return res.status(400).json({ ok: false, error: 'Usuario y contraseña (mín. 6 caracteres)' });
   const hash = bcrypt.hashSync(password, 10);
-  const r = db.prepare('INSERT INTO users (shop_id,username,display_name,role,password_hash,created_at) VALUES (?,?,?,?,?,?)')
-    .run(shop.id, username, displayName || username, 'dueno', hash, nowIso());
-  audit(shop.id, Number(r.lastInsertRowid), 'setup_dueno', username);
+  const r = await db.run('INSERT INTO users (shop_id,username,display_name,role,password_hash,created_at) VALUES (?,?,?,?,?,?)',
+    shop.id, username, displayName || username, 'dueno', hash, nowIso());
+  await audit(shop.id, Number(r.id), 'setup_dueno', username);
   res.json({ ok: true, message: 'Cuenta de dueño creada. Ya puedes entrar al panel.' });
-});
+}));
 
 // ----- Login con bloqueo 15 min tras 5 intentos fallidos -----
-app.post('/api/:slug/login', (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/:slug/login', ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const { username, password } = req.body || {};
-  const u = db.prepare('SELECT * FROM users WHERE shop_id=? AND username=?').get(shop.id, username);
+  const u = await db.get('SELECT * FROM users WHERE shop_id=? AND username=?', shop.id, username);
   if (!u || !u.active) return res.status(401).json({ ok: false, error: 'Usuario o contraseña incorrectos' });
   if (u.locked_until && new Date(u.locked_until) > new Date())
     return res.status(423).json({ ok: false, error: 'Cuenta bloqueada 15 minutos por intentos fallidos' });
   if (!bcrypt.compareSync(password || '', u.password_hash)) {
     const fails = u.failed_attempts + 1;
     const locked = fails >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
-    db.prepare('UPDATE users SET failed_attempts=?, locked_until=? WHERE id=?').run(fails, locked, u.id);
+    await db.run('UPDATE users SET failed_attempts=?, locked_until=? WHERE id=?', fails, locked, u.id);
     return res.status(401).json({ ok: false, error: 'Usuario o contraseña incorrectos' });
   }
-  db.prepare('UPDATE users SET failed_attempts=0, locked_until=NULL WHERE id=?').run(u.id);
+  await db.run('UPDATE users SET failed_attempts=0, locked_until=NULL WHERE id=?', u.id);
   const token = jwt.sign({ id: u.id, shopId: shop.id, slug: shop.slug, username: u.username, role: u.role, barberId: u.barber_id, displayName: u.display_name }, JWT_SECRET, { expiresIn: '30d' });
   res.json({ ok: true, token, user: { id: u.id, username: u.username, displayName: u.display_name, role: u.role, barberId: u.barber_id } });
-});
+}));
 
 // ----- Registro de Cliente final -----
-app.post('/api/:slug/register', (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/:slug/register', ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const { username, password, displayName, phone } = req.body || {};
   if (!username || !password || password.length < 6) return res.status(400).json({ ok: false, error: 'Usuario y contraseña (mín. 6 caracteres)' });
-  const exists = db.prepare('SELECT id FROM users WHERE shop_id=? AND username=?').get(shop.id, username);
+  const exists = await db.get('SELECT id FROM users WHERE shop_id=? AND username=?', shop.id, username);
   if (exists) return res.status(400).json({ ok: false, error: 'Ese usuario ya existe' });
-  const r = db.prepare('INSERT INTO users (shop_id,username,display_name,phone,role,password_hash,created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(shop.id, username, displayName || username, phone || '', 'cliente', bcrypt.hashSync(password, 10), nowIso());
-  const token = jwt.sign({ id: Number(r.lastInsertRowid), shopId: shop.id, slug: shop.slug, username, role: 'cliente', barberId: null, displayName: displayName || username }, JWT_SECRET, { expiresIn: '30d' });
+  const r = await db.run('INSERT INTO users (shop_id,username,display_name,phone,role,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',
+    shop.id, username, displayName || username, phone || '', 'cliente', bcrypt.hashSync(password, 10), nowIso());
+  const token = jwt.sign({ id: Number(r.id), shopId: shop.id, slug: shop.slug, username, role: 'cliente', barberId: null, displayName: displayName || username }, JWT_SECRET, { expiresIn: '30d' });
   res.json({ ok: true, token, user: { username, displayName: displayName || username, role: 'cliente' } });
-});
+}));
 
 // ----- Página pública: datos de la barbería + disponibilidad -----
-app.get('/api/public/:slug', (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.get('/api/public/:slug', ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   res.json({ ok: true, shop: shopPublic(shop) });
-});
-app.get('/api/public/:slug/availability', (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+}));
+app.get('/api/public/:slug/availability', ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const date = req.query.date;
   const err = date ? validateBookingDate(shop, date, shop.open_time) : 'Falta fecha';
   if (err) return res.status(400).json({ ok: false, error: err });
-  res.json({ ok: true, ...availability(shop, date) });
-});
+  res.json({ ok: true, ...(await availability(shop, date)) });
+}));
 
 // ----- Reserva pública (sin login) o como Cliente final -----
-app.post('/api/public/:slug/book', (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/public/:slug/book', ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const { serviceId, barberId, clientName, clientPhone, date, startTime, notes } = req.body || {};
   if (!clientName || !serviceId || !barberId || !date || !startTime) return res.status(400).json({ ok: false, error: 'Faltan datos de la reserva' });
   const err = validateBookingDate(shop, date, startTime);
   if (err) return res.status(400).json({ ok: false, error: err });
-  const svc = db.prepare('SELECT * FROM services WHERE id=? AND shop_id=?').get(serviceId, shop.id);
+  const svc = await db.get('SELECT * FROM services WHERE id=? AND shop_id=?', serviceId, shop.id);
   if (!svc) return res.status(400).json({ ok: false, error: 'Servicio no encontrado' });
   const startMin = toMin(startTime), endMin = startMin + svc.duration_minutes;
   if (startMin < toMin(shop.open_time) || endMin > toMin(shop.close_time)) return res.status(400).json({ ok: false, error: 'Fuera del horario de la barbería' });
-  const free = slotFree(shop, date, barberId, startMin, endMin);
+  const free = await slotFree(shop, date, barberId, startMin, endMin);
   if (!free.ok) return res.status(409).json({ ok: false, error: free.reason });
-  const r = db.prepare(`INSERT INTO bookings (shop_id,service_id,barber_id,client_name,client_phone,date,start_time,duration_minutes,price_cents,status,notes,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,'pendiente',?,?)`).run(shop.id, serviceId, barberId, clientName, clientPhone || '', date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
-  audit(shop.id, null, 'reserva_publica', `${clientName} ${date} ${startTime}`);
-  res.json({ ok: true, id: Number(r.lastInsertRowid), message: 'Reserva creada. Te esperamos.' });
-});
+  const r = await db.run(`INSERT INTO bookings (shop_id,service_id,barber_id,client_name,client_phone,date,start_time,duration_minutes,price_cents,status,notes,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'pendiente',?,?)`, shop.id, serviceId, barberId, clientName, clientPhone || '', date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
+  await audit(shop.id, null, 'reserva_publica', `${clientName} ${date} ${startTime}`);
+  res.json({ ok: true, id: Number(r.id), message: 'Reserva creada. Te esperamos.' });
+}));
 
 // ----- Panel (autenticado) -----
-app.get('/api/:slug/shop', auth, (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.get('/api/:slug/shop', auth, ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   if (!shop || req.user.shopId !== shop.id) return res.status(403).json({ ok: false, error: 'Sin permiso' });
-  const all = (sql, ...p) => db.prepare(sql).all(shop.id, ...p);
-  let bookings = all('SELECT * FROM bookings WHERE shop_id=? ORDER BY date, start_time');
+  const all = (sql, ...p) => db.all(sql, shop.id, ...p);
+  let bookings = await all('SELECT * FROM bookings WHERE shop_id=? ORDER BY date, start_time');
   if (req.user.role === 'barbero') bookings = bookings.filter((b) => b.barber_id === req.user.barberId);
   if (req.user.role === 'cliente') bookings = bookings.filter((b) => b.user_id === req.user.id);
   res.json({
     ok: true, shop: shopPublic(shop),
-    services: all('SELECT * FROM services WHERE shop_id=?'),
-    barbers: all('SELECT * FROM barbers WHERE shop_id=?'),
-    bookings, blocks: all('SELECT * FROM schedule_blocks WHERE shop_id=?'),
-    products: all('SELECT * FROM products WHERE shop_id=?'),
-    packages: all('SELECT * FROM packages WHERE shop_id=?'),
-    waitlist: all('SELECT * FROM waitlist WHERE shop_id=?'),
-    payments: all('SELECT * FROM payments WHERE shop_id=?'),
-    remindersSent: db.prepare('SELECT booking_id, kind FROM reminder_marks').all(),
-    users: req.user.role === 'dueno' ? all('SELECT id,username,display_name,phone,role,barber_id,active,created_at FROM users WHERE shop_id=?') : [],
+    services: await all('SELECT * FROM services WHERE shop_id=?'),
+    barbers: await all('SELECT * FROM barbers WHERE shop_id=?'),
+    bookings, blocks: await all('SELECT * FROM schedule_blocks WHERE shop_id=?'),
+    products: await all('SELECT * FROM products WHERE shop_id=?'),
+    packages: await all('SELECT * FROM packages WHERE shop_id=?'),
+    waitlist: await all('SELECT * FROM waitlist WHERE shop_id=?'),
+    payments: await all('SELECT * FROM payments WHERE shop_id=?'),
+    remindersSent: await db.all('SELECT booking_id, kind FROM reminder_marks'),
+    users: req.user.role === 'dueno' ? await all('SELECT id,username,display_name,phone,role,barber_id,active,created_at FROM users WHERE shop_id=?') : [],
   });
-});
+}));
 
 // Horarios bloqueados (solo dueño)
-app.post('/api/:slug/blocks', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/:slug/blocks', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { barberId, date, weekday, startTime, endTime, reason } = req.body || {};
   if (!date && weekday === undefined && weekday === null) return res.status(400).json({ ok: false, error: 'Indica fecha, día de semana o diario' });
-  const r = db.prepare('INSERT INTO schedule_blocks (shop_id,barber_id,date,weekday,start_time,end_time,reason,created_at) VALUES (?,?,?,?,?,?,?,?)')
-    .run(shop.id, barberId || null, date || '', weekday ?? null, startTime || '', endTime || '', reason || '', nowIso());
+  const r = await db.run('INSERT INTO schedule_blocks (shop_id,barber_id,date,weekday,start_time,end_time,reason,created_at) VALUES (?,?,?,?,?,?,?,?)',
+    shop.id, barberId || null, date || '', weekday ?? null, startTime || '', endTime || '', reason || '', nowIso());
   // Aviso: citas ya reservadas dentro del bloqueo (NO se cancelan solas).
   let conflicts = 0;
-  const bookings = db.prepare('SELECT * FROM bookings WHERE shop_id=? AND status NOT IN (\'cancelada\',\'no_llego\')').all(shop.id);
+  const bookings = await db.all('SELECT * FROM bookings WHERE shop_id=? AND status NOT IN (\'cancelada\',\'no_llego\')', shop.id);
   for (const b of bookings) {
     const blk = { barber_id: barberId || null, date: date || '', weekday: weekday ?? null, start_time: startTime || '', end_time: endTime || '' };
     if (blockCovers(blk, b.date, b.barber_id, toMin(b.start_time), toMin(b.start_time) + b.duration_minutes)) conflicts++;
   }
-  audit(shop.id, req.user.id, 'crear_bloqueo', `${date || 'semanal/diario'} ${startTime || ''}-${endTime || ''} ${reason || ''} (${conflicts} citas afectadas)`);
-  res.json({ ok: true, id: Number(r.lastInsertRowid), conflictCount: conflicts });
-});
-app.delete('/api/:slug/blocks/:id', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
-  db.prepare('DELETE FROM schedule_blocks WHERE id=? AND shop_id=?').run(req.params.id, shop.id);
-  audit(shop.id, req.user.id, 'borrar_bloqueo', `bloqueo ${req.params.id}`);
+  await audit(shop.id, req.user.id, 'crear_bloqueo', `${date || 'semanal/diario'} ${startTime || ''}-${endTime || ''} ${reason || ''} (${conflicts} citas afectadas)`);
+  res.json({ ok: true, id: Number(r.id), conflictCount: conflicts });
+}));
+app.delete('/api/:slug/blocks/:id', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
+  await db.run('DELETE FROM schedule_blocks WHERE id=? AND shop_id=?', req.params.id, shop.id);
+  await audit(shop.id, req.user.id, 'borrar_bloqueo', `bloqueo ${req.params.id}`);
   res.json({ ok: true });
-});
+}));
 
 // Reservas del panel (dueño/barbero/cliente según rol)
-app.post('/api/:slug/bookings', auth, (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/:slug/bookings', auth, ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { serviceId, barberId, clientName, clientPhone, date, startTime, notes } = req.body || {};
   const err = validateBookingDate(shop, date, startTime);
   if (err) return res.status(400).json({ ok: false, error: err });
-  const svc = db.prepare('SELECT * FROM services WHERE id=? AND shop_id=?').get(serviceId, shop.id);
+  const svc = await db.get('SELECT * FROM services WHERE id=? AND shop_id=?', serviceId, shop.id);
   if (!svc) return res.status(400).json({ ok: false, error: 'Servicio no encontrado' });
-  const free = slotFree(shop, date, barberId, toMin(startTime), toMin(startTime) + svc.duration_minutes);
+  const free = await slotFree(shop, date, barberId, toMin(startTime), toMin(startTime) + svc.duration_minutes);
   if (!free.ok) return res.status(409).json({ ok: false, error: free.reason });
-  const r = db.prepare(`INSERT INTO bookings (shop_id,service_id,barber_id,client_name,client_phone,user_id,date,start_time,duration_minutes,price_cents,status,notes,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,'pendiente',?,?)`).run(shop.id, serviceId, barberId, clientName, clientPhone || '', req.user.role === 'cliente' ? req.user.id : null, date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
-  res.json({ ok: true, id: Number(r.lastInsertRowid) });
-});
-app.patch('/api/:slug/bookings/:id', auth, (req, res) => {
-  const shop = shopBySlug(req.params.slug);
-  const b = db.prepare('SELECT * FROM bookings WHERE id=? AND shop_id=?').get(req.params.id, shop.id);
+  const r = await db.run(`INSERT INTO bookings (shop_id,service_id,barber_id,client_name,client_phone,user_id,date,start_time,duration_minutes,price_cents,status,notes,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'pendiente',?,?)`, shop.id, serviceId, barberId, clientName, clientPhone || '', req.user.role === 'cliente' ? req.user.id : null, date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
+  res.json({ ok: true, id: Number(r.id) });
+}));
+app.patch('/api/:slug/bookings/:id', auth, ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
+  const b = await db.get('SELECT * FROM bookings WHERE id=? AND shop_id=?', req.params.id, shop.id);
   if (!b) return res.status(404).json({ ok: false, error: 'Reserva no encontrada' });
   if (req.user.role === 'barbero' && b.barber_id !== req.user.barberId) return res.status(403).json({ ok: false, error: 'No es tu agenda' });
   if (req.user.role === 'cliente' && b.user_id !== req.user.id) return res.status(403).json({ ok: false, error: 'No es tu reserva' });
   const { status } = req.body || {};
   if (!['pendiente', 'confirmada', 'atendida', 'cancelada', 'no_llego'].includes(status)) return res.status(400).json({ ok: false, error: 'Estado inválido' });
-  db.prepare('UPDATE bookings SET status=? WHERE id=?').run(status, b.id);
-  audit(shop.id, req.user.id, 'cambiar_estado_reserva', `#${b.id} -> ${status}`);
+  await db.run('UPDATE bookings SET status=? WHERE id=?', status, b.id);
+  await audit(shop.id, req.user.id, 'cambiar_estado_reserva', `#${b.id} -> ${status}`);
   res.json({ ok: true });
-});
-app.delete('/api/:slug/bookings/:id', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
-  db.prepare('DELETE FROM bookings WHERE id=? AND shop_id=?').run(req.params.id, shop.id);
+}));
+app.delete('/api/:slug/bookings/:id', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
+  await db.run('DELETE FROM bookings WHERE id=? AND shop_id=?', req.params.id, shop.id);
   res.json({ ok: true });
-});
+}));
 
 // Pagos manuales (efectivo/tarjeta/transferencia, anticipo, propina, reembolso)
-app.post('/api/:slug/payments', auth, requireRole('dueno', 'barbero'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/:slug/payments', auth, requireRole('dueno', 'barbero'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { bookingId, kind, method, amountCents, tipCents } = req.body || {};
   if (!['anticipo', 'pago', 'reembolso'].includes(kind)) return res.status(400).json({ ok: false, error: 'Tipo de pago inválido' });
-  db.prepare('INSERT INTO payments (shop_id,booking_id,kind,method,amount_cents,tip_cents,created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(shop.id, bookingId, kind, method || 'efectivo', amountCents || 0, tipCents || 0, nowIso());
-  audit(shop.id, req.user.id, 'pago', `#${bookingId} ${kind} $${money(amountCents || 0)}`);
+  await db.run('INSERT INTO payments (shop_id,booking_id,kind,method,amount_cents,tip_cents,created_at) VALUES (?,?,?,?,?,?,?)',
+    shop.id, bookingId, kind, method || 'efectivo', amountCents || 0, tipCents || 0, nowIso());
+  await audit(shop.id, req.user.id, 'pago', `#${bookingId} ${kind} $${money(amountCents || 0)}`);
   res.json({ ok: true });
-});
+}));
 
 // Lista de espera: cambiar estado (avisado / reservado / cancelado)
-app.patch('/api/:slug/waitlist/:id', auth, requireRole('dueno', 'barbero'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.patch('/api/:slug/waitlist/:id', auth, requireRole('dueno', 'barbero'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { status } = req.body || {};
   if (!['esperando', 'avisado', 'reservado', 'cancelado'].includes(status)) return res.status(400).json({ ok: false, error: 'Estado inválido' });
-  db.prepare('UPDATE waitlist SET status=? WHERE id=? AND shop_id=?').run(status, req.params.id, shop.id);
+  await db.run('UPDATE waitlist SET status=? WHERE id=? AND shop_id=?', status, req.params.id, shop.id);
   res.json({ ok: true });
-});
+}));
 
 // Recordatorios: marcar un recordatorio (24h / 1h) como enviado
-app.post('/api/:slug/reminders', auth, requireRole('dueno', 'barbero'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/:slug/reminders', auth, requireRole('dueno', 'barbero'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { bookingId, kind } = req.body || {};
   if (!['24h', '1h'].includes(kind)) return res.status(400).json({ ok: false, error: 'Tipo inválido' });
-  const b = db.prepare('SELECT * FROM bookings WHERE id=? AND shop_id=?').get(bookingId, shop.id);
+  const b = await db.get('SELECT * FROM bookings WHERE id=? AND shop_id=?', bookingId, shop.id);
   if (!b) return res.status(404).json({ ok: false, error: 'Reserva no encontrada' });
-  db.prepare('INSERT OR IGNORE INTO reminder_marks (booking_id, kind, sent_at) VALUES (?,?,?)').run(bookingId, kind, nowIso());
+  await db.run('INSERT OR IGNORE INTO reminder_marks (booking_id, kind, sent_at) VALUES (?,?,?)', bookingId, kind, nowIso());
   res.json({ ok: true });
-});
+}));
 
 // Lista de espera
-app.post('/api/:slug/waitlist', (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/:slug/waitlist', ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const { clientName, clientPhone, date, serviceId, barberId } = req.body || {};
-  db.prepare('INSERT INTO waitlist (shop_id,client_name,client_phone,date,service_id,barber_id,created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(shop.id, clientName, clientPhone || '', date, serviceId || null, barberId || null, nowIso());
+  await db.run('INSERT INTO waitlist (shop_id,client_name,client_phone,date,service_id,barber_id,created_at) VALUES (?,?,?,?,?,?,?)',
+    shop.id, clientName, clientPhone || '', date, serviceId || null, barberId || null, nowIso());
   res.json({ ok: true });
-});
+}));
 
 // Ajustes del dueño (ventana de reserva y anticipación mínima)
-app.patch('/api/:slug/settings', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.patch('/api/:slug/settings', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { bookingWindowDays, minLeadHours, openTime, closeTime, depositPercent } = req.body || {};
-  db.prepare('UPDATE shops SET booking_window_days=COALESCE(?,?,booking_window_days), min_lead_hours=COALESCE(?,?,min_lead_hours), open_time=COALESCE(?,?,open_time), close_time=COALESCE(?,?,close_time), deposit_percent=COALESCE(?,?,deposit_percent) WHERE id=?')
-    .run(bookingWindowDays ?? null, bookingWindowDays ?? null, minLeadHours ?? null, minLeadHours ?? null, openTime ?? null, openTime ?? null, closeTime ?? null, closeTime ?? null, depositPercent ?? null, depositPercent ?? null, shop.id);
+  await db.run('UPDATE shops SET booking_window_days=COALESCE(?,?,booking_window_days), min_lead_hours=COALESCE(?,?,min_lead_hours), open_time=COALESCE(?,?,open_time), close_time=COALESCE(?,?,close_time), deposit_percent=COALESCE(?,?,deposit_percent) WHERE id=?',
+    bookingWindowDays ?? null, bookingWindowDays ?? null, minLeadHours ?? null, minLeadHours ?? null, openTime ?? null, openTime ?? null, closeTime ?? null, closeTime ?? null, depositPercent ?? null, depositPercent ?? null, shop.id);
   res.json({ ok: true });
-});
+}));
 
 // Servicios / barberos / productos / paquetes (dueño)
-app.post('/api/:slug/services', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.post('/api/:slug/services', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { name, description, priceCents, durationMinutes } = req.body || {};
-  const r = db.prepare('INSERT INTO services (shop_id,name,description,price_cents,duration_minutes) VALUES (?,?,?,?,?)').run(shop.id, name, description || '', priceCents, durationMinutes);
-  res.json({ ok: true, id: Number(r.lastInsertRowid) });
-});
-app.patch('/api/:slug/services/:id', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+  const r = await db.run('INSERT INTO services (shop_id,name,description,price_cents,duration_minutes) VALUES (?,?,?,?,?)', shop.id, name, description || '', priceCents, durationMinutes);
+  res.json({ ok: true, id: Number(r.id) });
+}));
+app.patch('/api/:slug/services/:id', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { name, description, priceCents, durationMinutes } = req.body || {};
-  db.prepare('UPDATE services SET name=COALESCE(?,?,name), description=COALESCE(?,?,description), price_cents=COALESCE(?,?,price_cents), duration_minutes=COALESCE(?,?,duration_minutes) WHERE id=? AND shop_id=?')
-    .run(name ?? null, name ?? null, description ?? null, description ?? null, priceCents ?? null, priceCents ?? null, durationMinutes ?? null, durationMinutes ?? null, req.params.id, shop.id);
+  await db.run('UPDATE services SET name=COALESCE(?,?,name), description=COALESCE(?,?,description), price_cents=COALESCE(?,?,price_cents), duration_minutes=COALESCE(?,?,duration_minutes) WHERE id=? AND shop_id=?',
+    name ?? null, name ?? null, description ?? null, description ?? null, priceCents ?? null, priceCents ?? null, durationMinutes ?? null, durationMinutes ?? null, req.params.id, shop.id);
   res.json({ ok: true });
-});
-app.delete('/api/:slug/services/:id', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
-  db.prepare('UPDATE services SET active=0 WHERE id=? AND shop_id=?').run(req.params.id, shop.id);
+}));
+app.delete('/api/:slug/services/:id', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
+  await db.run('UPDATE services SET active=0 WHERE id=? AND shop_id=?', req.params.id, shop.id);
   res.json({ ok: true });
-});
-app.post('/api/:slug/barbers', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+}));
+app.post('/api/:slug/barbers', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { name, specialty } = req.body || {};
-  const r = db.prepare('INSERT INTO barbers (shop_id,name,specialty) VALUES (?,?,?)').run(shop.id, name, specialty || '');
-  res.json({ ok: true, id: Number(r.lastInsertRowid) });
-});
-app.patch('/api/:slug/barbers/:id', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+  const r = await db.run('INSERT INTO barbers (shop_id,name,specialty) VALUES (?,?,?)', shop.id, name, specialty || '');
+  res.json({ ok: true, id: Number(r.id) });
+}));
+app.patch('/api/:slug/barbers/:id', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { name, specialty } = req.body || {};
-  db.prepare('UPDATE barbers SET name=COALESCE(?,?,name), specialty=COALESCE(?,?,specialty) WHERE id=? AND shop_id=?')
-    .run(name ?? null, name ?? null, specialty ?? null, specialty ?? null, req.params.id, shop.id);
+  await db.run('UPDATE barbers SET name=COALESCE(?,?,name), specialty=COALESCE(?,?,specialty) WHERE id=? AND shop_id=?',
+    name ?? null, name ?? null, specialty ?? null, specialty ?? null, req.params.id, shop.id);
   res.json({ ok: true });
-});
-app.delete('/api/:slug/barbers/:id', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
-  db.prepare('UPDATE barbers SET active=0 WHERE id=? AND shop_id=?').run(req.params.id, shop.id);
+}));
+app.delete('/api/:slug/barbers/:id', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
+  await db.run('UPDATE barbers SET active=0 WHERE id=? AND shop_id=?', req.params.id, shop.id);
   res.json({ ok: true });
-});
-app.post('/api/:slug/users', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+}));
+app.post('/api/:slug/users', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { username, password, displayName, role, barberId } = req.body || {};
   if (!['barbero', 'cliente', 'dueno'].includes(role)) return res.status(400).json({ ok: false, error: 'Rol inválido' });
-  const r = db.prepare('INSERT INTO users (shop_id,username,display_name,role,barber_id,password_hash,created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(shop.id, username, displayName || username, role, barberId || null, bcrypt.hashSync(password, 10), nowIso());
-  res.json({ ok: true, id: Number(r.lastInsertRowid) });
-});
+  const r = await db.run('INSERT INTO users (shop_id,username,display_name,role,barber_id,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',
+    shop.id, username, displayName || username, role, barberId || null, bcrypt.hashSync(password, 10), nowIso());
+  res.json({ ok: true, id: Number(r.id) });
+}));
 
 // Reportes simples
-app.get('/api/:slug/reports', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+app.get('/api/:slug/reports', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   const { from, to } = req.query;
-  const bookings = db.prepare('SELECT * FROM bookings WHERE shop_id=? AND date>=? AND date<=?').all(shop.id, from || '2000-01-01', to || '2999-12-31');
-  const payments = db.prepare('SELECT * FROM payments WHERE shop_id=?').all(shop.id);
+  const bookings = await db.all('SELECT * FROM bookings WHERE shop_id=? AND date>=? AND date<=?', shop.id, from || '2000-01-01', to || '2999-12-31');
+  const payments = await db.all('SELECT * FROM payments WHERE shop_id=?', shop.id);
   const income = payments.filter((p) => p.kind !== 'reembolso').reduce((a, p) => a + p.amount_cents + p.tip_cents, 0);
   const byBarber = {};
   for (const b of bookings) byBarber[b.barber_id] = (byBarber[b.barber_id] || 0) + 1;
   res.json({ ok: true, totalBookings: bookings.length, attended: bookings.filter((b) => b.status === 'atendida').length, noShow: bookings.filter((b) => b.status === 'no_llego').length, cancelled: bookings.filter((b) => b.status === 'cancelada').length, incomeCents: income, byBarber });
-});
+}));
 
-app.get('/api/health', (req, res) => res.json({ ok: true, version: '1.0.0' }));
+app.get('/api/health', (req, res) => res.json({ ok: true, version: '1.0.0', db: db.kind }));
 
 // Respaldo CSV (solo dueño): reservas + catálogo + bloqueos.
-// Imprescindible en Render free, donde la base SQLite es efímera y se
-// puede perder en cada redeploy: exportar antes de redesplegar.
-app.get('/api/:slug/export', auth, requireRole('dueno'), (req, res) => {
-  const shop = shopBySlug(req.params.slug);
+// Con Supabase la base ya no se pierde al redeployar, pero el respaldo
+// sigue siendo útil antes de un cambio grande.
+app.get('/api/:slug/export', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
   if (!shop || req.user.shopId !== shop.id) return res.status(403).json({ ok: false, error: 'Sin permiso' });
   const csv = (rows) => rows.map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
-  const bookings = db.prepare('SELECT id,client_name,client_phone,date,start_time,duration_minutes,price_cents,status,notes FROM bookings WHERE shop_id=? ORDER BY date,start_time').all(shop.id);
-  const services = db.prepare('SELECT id,name,price_cents,duration_minutes FROM services WHERE shop_id=?').all(shop.id);
-  const blocks = db.prepare('SELECT id,date,weekday,start_time,end_time,reason FROM schedule_blocks WHERE shop_id=?').all(shop.id);
+  const bookings = await db.all('SELECT id,client_name,client_phone,date,start_time,duration_minutes,price_cents,status,notes FROM bookings WHERE shop_id=? ORDER BY date,start_time', shop.id);
+  const services = await db.all('SELECT id,name,price_cents,duration_minutes FROM services WHERE shop_id=?', shop.id);
+  const blocks = await db.all('SELECT id,date,weekday,start_time,end_time,reason FROM schedule_blocks WHERE shop_id=?', shop.id);
   const out = [
     '# BARBERX respaldo — ' + shop.slug + ' — ' + nowIso(),
     '',
@@ -520,8 +604,32 @@ app.get('/api/:slug/export', auth, requireRole('dueno'), (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="barberx-respaldo-${shop.slug}.csv"`);
   res.send(out);
-});
+}));
 app.get('/', (req, res) => res.redirect('/b/axel-prueba'));
 app.get('/b/:slug', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
-app.listen(PORT, '0.0.0.0', () => console.log(`BARBERX en http://localhost:${PORT} — reserva pública: /b/axel-prueba — panel: /panel.html`));
+// Manejador de errores (después de las rutas): un error de base de datos
+// responde 500 en español en vez de dejar la petición colgada.
+app.use((err, req, res, next) => {
+  console.error('Error:', err && err.message);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ ok: false, error: 'Error del servidor, inténtalo de nuevo' });
+});
+
+// ---------- Arranque ----------
+// La base se crea (o se conecta) ANTES de escuchar: si Supabase no responde,
+// el servidor no arranca a medias y el error se ve en el log de Render.
+(async () => {
+  try {
+    await db.ping();
+    await initSchema();
+    await seed();
+    if (USE_PG) console.log('Base de datos: Postgres (Supabase, DATABASE_URL). Los datos YA NO se pierden al redeployar.');
+    else console.log('Base de datos: SQLite local (./data/barberia.db). Sin DATABASE_URL: solo para pruebas locales; en Render free se pierde al redeployar.');
+    app.listen(PORT, '0.0.0.0', () => console.log(`BARBERX en http://localhost:${PORT} — reserva pública: /b/axel-prueba — panel: /panel.html`));
+  } catch (e) {
+    console.error('No se pudo conectar a la base de datos:', e.message);
+    if (USE_PG) console.error('Revisa DATABASE_URL en Render (cadena de Supabase) y que el proyecto de Supabase esté activo.');
+    process.exit(1);
+  }
+})();

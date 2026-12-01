@@ -16,6 +16,13 @@ async function j(method, path, body, token) {
   // 0. Salud y catálogo público
   let r = await j('GET', '/api/health');
   check('health', r.body.ok);
+  check('health dice la base (postgres o sqlite)', r.body.db === 'postgres' || r.body.db === 'sqlite', `db=${r.body.db}`);
+  for (const [p, needle] of [['/b/axel-prueba', 'BARBERX'], ['/panel.html', 'BARBERX'], ['/setup.html', 'Crear']]) {
+    const pr = await fetch(BASE + p);
+    const txt = await pr.text();
+    check(`página ${p} 200`, pr.status === 200, `status=${pr.status}`);
+    check(`página ${p} contiene ${needle}`, txt.includes(needle));
+  }
   r = await j('GET', `/api/public/${SLUG}`);
   check('catálogo público: 5 servicios, 3 barberos', r.body.shop && r.body.shop.name.includes('Axel') && true);
   const avail0 = await j('GET', `/api/public/${SLUG}/availability?date=${addDays(2)}`);
@@ -28,6 +35,19 @@ async function j(method, path, body, token) {
   check('login dueño', r.body.ok && !!r.body.token, `status=${r.status}`);
   const token = r.body.token;
   if (!token) { console.log('Sin token, no se puede seguir.'); process.exit(1); }
+
+  // 1b. Crear usuario barbero + entrar como barbero (el botón Usuarios del panel)
+  // Usuario con sufijo aleatorio: la prueba se puede correr varias veces
+  // contra la misma base sin chocar con el usuario de la corrida anterior.
+  const barberUser = 'barbero-prueba-' + Math.random().toString(36).slice(2, 6);
+  const barberPass = 'Barbero-' + Math.random().toString(36).slice(2, 10);
+  r = await j('POST', `/api/${SLUG}/users`, { username: barberUser, password: barberPass, displayName: 'Barbero Prueba', role: 'barbero', barberId: 1 }, token);
+  check('crear usuario barbero', r.body.ok, `status=${r.status} ${r.body.error || ''} id=${r.body.id}`);
+  r = await j('POST', `/api/${SLUG}/login`, { username: barberUser, password: barberPass });
+  check('login barbero', r.body.ok && r.body.user && r.body.user.role === 'barbero', `status=${r.status}`);
+  const barberToken = r.body.token;
+  r = await j('GET', `/api/${SLUG}/shop`, null, barberToken);
+  check('panel barbero: solo ve su agenda', r.body.ok && Array.isArray(r.body.bookings), `bookings=${r.body.bookings?.length}`);
 
   // 2. Bloqueo 2026-11-27 14:00-16:00 (fecha futura respecto a la prueba original; aquí usamos +2 días)
   const testDate = addDays(2);
@@ -60,6 +80,12 @@ async function j(method, path, body, token) {
   // 8. Doble reserva a la misma hora debe fallar
   r = await j('POST', `/api/public/${SLUG}/book`, { serviceId: 4, barberId: 2, clientName: 'Doble', date: testDate, startTime: '10:00' });
   check('doble reserva rechazada', r.status === 409, `status=${r.status}`);
+
+  // 9. Marcar recordatorio 24h como enviado (y dos veces: no debe fallar)
+  r = await j('POST', `/api/${SLUG}/reminders`, { bookingId, kind: '24h' }, token);
+  check('marcar recordatorio 24h', r.body.ok, `status=${r.status} ${r.body.error || ''}`);
+  r = await j('POST', `/api/${SLUG}/reminders`, { bookingId, kind: '24h' }, token);
+  check('marcar recordatorio 24h otra vez (sin duplicar)', r.body.ok, `status=${r.status}`);
 
   // Limpieza: borrar bloqueo y reservas de prueba
   await j('DELETE', `/api/${SLUG}/blocks/${blockId}`, null, token);

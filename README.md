@@ -40,9 +40,16 @@ sus clientes finales reservan solos por enlace público.
 
 ## Stack
 
-Node 22+ / Express / SQLite (`node:sqlite`, incluido en Node, sin
-dependencias nativas). Dependencias npm: `express`, `bcryptjs`,
-`jsonwebtoken`. Sin cuentas de Muse ni servicios propietarios.
+Node 22+ / Express / **Postgres en Supabase (gratis) en producción**,
+con **SQLite (`node:sqlite`) como respaldo local** cuando no hay
+`DATABASE_URL`. Dependencias npm: `express`, `bcryptjs`,
+`jsonwebtoken`, `pg`. Sin cuentas de Muse ni servicios propietarios.
+
+**Lo importante:** la base de datos ya NO vive en Render. Vive en
+Supabase, así que **ya no se pierde al redeployar ni al dormirse el
+servicio**: usuarios, contraseñas, reservas y bloqueos se quedan.
+Render free solo se duerme a los 15 min sin uso y tarda ~1 min en
+despertar; los datos siguen ahí.
 
 ## Uso local
 
@@ -52,6 +59,11 @@ npm install
 cp .env.example .env   # cambia JWT_SECRET por uno largo y aleatorio
 npm start              # http://localhost:3000
 ```
+
+Sin `DATABASE_URL`, el servidor usa SQLite local (`./data/barberia.db`)
+y lo avisa en el log: solo para pruebas en tu computadora. Para probar
+el camino de Supabase en local, pon en `.env` la misma `DATABASE_URL`
+de Supabase (ver "Base de datos gratis en Supabase" abajo).
 
 - Reserva pública: http://localhost:3000/b/axel-prueba
 - Panel: http://localhost:3000/panel.html
@@ -83,11 +95,55 @@ npm start          # en una terminal
 node test.js       # en otra; crea dueño/bloqueo/reservas de prueba y las borra
 ```
 
-Pruebas que cubre: salud, catálogo público, login de dueño, crear bloqueo,
-reserva dentro del bloqueo (debe fallar 409), reserva fuera del bloqueo
-(debe funcionar), reserva a 30 días (debe funcionar), fecha pasada
-(debe fallar 400), fecha a más de 90 días (debe fallar 400) y doble
-reserva a la misma hora (debe fallar 409).
+Pruebas que cubre (24 en total): salud + qué base usa, páginas
+`/b/axel-prueba`, `/panel.html` y `/setup.html` (200 y con BARBERX),
+catálogo público, login de dueño, crear usuario barbero y entrar como
+barbero (solo ve su agenda), crear bloqueo, reserva dentro del bloqueo
+(debe fallar 409), reserva fuera del bloqueo (debe funcionar), reserva
+a 30 días (debe funcionar), fecha pasada (debe fallar 400), fecha a
+más de 90 días (debe fallar 400), doble reserva a la misma hora
+(debe fallar 409) y marcar recordatorio 24h dos veces (sin duplicar).
+
+## Base de datos gratis en Supabase (antes de subir a Render)
+
+La app en Render ya no guarda los datos: los guarda Supabase. Por eso
+primero se crea la base gratis en Supabase y luego se conecta a Render.
+Sin este paso, el servidor no arranca en producción.
+
+**Paso a paso (lo hace Axel; yo no creo cuentas ni subo código):**
+
+1. **Crea cuenta en Supabase** (https://supabase.com, gratis, con tu
+   correo). No pide tarjeta.
+2. **Crea un proyecto**: haz tap en "New project", ponle nombre
+   (ej. `barberx`), elige una contraseña para la base de datos
+   (anótala: es la contraseña de la base, distinta a tu contraseña
+   de Supabase) y región cercana (ej. US East). Espera a que se cree
+   (unos 2 minutos).
+3. **Copia la cadena de conexión**: en el proyecto, ve a
+   Settings (el engrane) → Database → Connection string → URI.
+   Elige la de **Session pooler** (es la recomendada: empieza con
+   `postgresql://postgres.<algo>@aws-...pooler.supabase.com:6543/postgres`).
+   Esa cadena lleva tu contraseña de la base: cópiala completa y
+   **no la pegues en ningún chat ni en GitHub**, solo en Render.
+4. **Pégala en Render como `DATABASE_URL`**: en tu servicio `barberx`
+   en Render → Environment → Add Environment Variable, clave
+   `DATABASE_URL`, valor la cadena que copiaste. Guarda.
+5. **Redeploya** en Render (Manual Deploy → Deploy latest commit, o
+   sube el zip nuevo a GitHub y Render lo redeploya solo). Al arrancar,
+   el servidor crea las tablas solo y siembra la barbería de prueba.
+   En el log de Render debe decir: "Base de datos: Postgres
+   (Supabase, DATABASE_URL)".
+6. **Crea la cuenta de dueño** en `https://barberx.onrender.com/setup.html`
+   (slug `axel-prueba`, usuario y contraseña nuevos). Esa cuenta ya
+   no se pierde al redeployar.
+
+**Límites honestos del gratis de Supabase:** 500 MB de base (una
+barbería usa texto, cabe de sobra), 50.000 usuarios de login al mes
+(aquí el login es propio, no usa ese límite). Si el proyecto pasa
+7 días sin usarse, Supabase lo **pausa** (no borra nada): se reactiva
+con un botón en el panel de Supabase. En Render free el servicio
+sigue durmiéndose a los 15 min sin uso y tardando ~1 min en despertar,
+pero los datos ya no se pierden.
 
 ## Despliegue gratis en Render (pruebas finales) — elegido
 
@@ -105,19 +161,20 @@ y en comparativas de precios de noviembre de 2026):**
   pruebas finales está bien; para clientes reales, no.
 - **750 horas gratis al mes por workspace.** Si se agotan, los servicios
   free se suspenden hasta el mes siguiente. Un solo servicio cabe en la cuota.
-- **El disco es efímero en free: la base SQLite se puede perder en cada
-  redeploy o reinicio.** No hay Persistent Disk en el plan free.
-  Por eso: usa SQLite solo para pruebas y **exporta el respaldo CSV
-  antes de cada redeploy** (panel → `GET /api/<slug>/export`, solo dueño).
+- **La base YA NO se pierde:** vive en Supabase, no en el disco efímero
+  de Render. Redeployar, reiniciar o dormirse ya no borra usuarios,
+  contraseñas ni reservas. El respaldo CSV sigue siendo útil antes de
+  un cambio grande, pero ya no es obligatorio antes de cada redeploy.
 - **Postgres gratis de Render expira a los 30 días** (+14 días de gracia
-  para pasar a pago, luego se borra). Por eso NO se usa Postgres gratis
-  aquí: para pruebas, SQLite + respaldo CSV frecuente; para producción,
-  Postgres pago.
+  para pasar a pago, luego se borra). Por eso NO se usa: la base es
+  Supabase, no Render.
 - Render dice explícitamente no usar las instancias free en producción.
 
 ### Paso a paso (lo hace Axel; yo no creo cuentas ni subo código)
 
-1. **Sube el código a GitHub:** crea un repositorio (ej. `barberx`),
+1. **Primero crea la base en Supabase** (ver "Base de datos gratis en
+   Supabase" arriba) y ten lista la cadena de conexión.
+2. **Sube el código a GitHub:** crea un repositorio (ej. `barberx`),
    sube todo el contenido de `barberia-app/` **excepto** `node_modules/`,
    `data/*.db`, `backups/` y `.env` (ya están en `.gitignore`).
 2. **Crea cuenta en Render** (https://render.com, gratis, sin tarjeta)
@@ -126,9 +183,13 @@ y en comparativas de precios de noviembre de 2026):**
    `render.yaml` y crea el Web Service **barberx** (plan free, Node,
    Build `npm install`, Start `npm start`, health check `/api/health`).
    `JWT_SECRET` se genera solo en Render; no lo escribas en el repo.
+   `DATABASE_URL` queda vacía en el Blueprint: **pégala a mano** en
+   Environment con la cadena de Supabase (ver paso 4 de Supabase
+   arriba). Sin `DATABASE_URL` el servicio no arranca en producción.
    O, sin Blueprint: New > Web Service, elige el repo, Runtime Node,
-   Build `npm install`, Start `npm start`, plan **Free**, y añade la
-   variable `JWT_SECRET` (Generate) y `NODE_ENV=production`.
+   Build `npm install`, Start `npm start`, plan **Free**, y añade las
+   variables `JWT_SECRET` (Generate), `DATABASE_URL` (la de Supabase)
+   y `NODE_ENV=production`.
 4. **Espera el primer deploy** (unos minutos). Tu URL temporal será algo
    como `https://barberx.onrender.com` (el nombre exacto lo confirma Render).
 5. **Crea la cuenta de dueño** (solo la primera vez, contra esa URL):
@@ -144,31 +205,36 @@ y en comparativas de precios de noviembre de 2026):**
    y prueba la reserva pública en `https://barberx.onrender.com/b/axel-prueba`.
 6. **Para despertar el servicio** tras 15 min sin uso: abre la URL y
    espera ~1 minuto; la primera carga es lenta, las siguientes ya van normal.
-7. **Respaldo antes de cada redeploy o cambio:** en el panel, descarga
-   el CSV de respaldo (`GET /api/<slug>/export`, solo dueño). En local,
-   también sirve `sh scripts/backup.sh` (copia `data/barberia.db` a
-   `backups/`).
+7. **Respaldo antes de un cambio grande:** en el panel, descarga
+   el CSV de respaldo (`GET /api/<slug>/export`, solo dueño). Con
+   Supabase ya no es obligatorio antes de cada redeploy, porque los
+   datos no se pierden. En local, también sirve `sh scripts/backup.sh`
+   (copia `data/barberia.db` a `backups/`, solo para el modo SQLite).
 
 ### Pasar a pago (sin cambiar código)
 
 Cuando las pruebas pasen y haya clientes reales:
 1. En Render, cambia el Web Service de **Free a Starter ($7/mes)**:
    siempre prendido, sin dormir, 512 MB RAM, 0.5 CPU.
-2. Cambia la base: **Postgres pago desde $6/mes + $0.30/GB de
-   almacenamiento** (total real ~$13.30/mes con 1 GB, web $7 + Postgres
-   $6 + $0.30 de disco). El código hoy usa SQLite, así que el cambio a
-   Postgres implica sustituir `node:sqlite` por `pg` (ver "Pasar a
-   Postgres" abajo) — es el único cambio de código pendiente para
-   producción. Alternativa sin cambiar código: **Persistent Disk de
-   Render ($0.25/GB-mes)** en el servicio Starter, montado en `./data`.
+2. La base **sigue siendo Supabase gratis** (500 MB): no hay que pagar
+   Postgres de Render ni cambiar código. El cambio a Postgres ya está
+   hecho (driver `pg` + `DATABASE_URL`). Si un día Supabase gratis se
+   queda corto, su plan Pro es $25/mes; antes de eso, una barbería
+   cabe de sobra en 500 MB.
 3. Apunta el dominio propio (ej. `barberx.app`) en Render > Settings >
    Custom Domain; el certificado HTTPS es automático.
-4. Cambia `JWT_SECRET` por uno nuevo si el de pruebas se filtró, y
-   vuelve a crear las cuentas si la base free se perdió (por eso el
-   respaldo CSV es obligatorio antes del cambio).
+4. Cambia `JWT_SECRET` por uno nuevo si el de pruebas se filtró.
 
-Total pago estimado: **$13/mes** (web Starter $7 + Postgres $6, más
-$0.30/GB de disco de la base). El workspace Hobby de Render es $0.
+Total pago estimado: **$7/mes** (web Starter $7; base Supabase $0).
+El workspace Hobby de Render es $0.
+
+### Pasar a Postgres (ya hecho, 2026-12-01)
+
+El cambio a Postgres ya está hecho: `server.js` usa el driver `pg`
+con `DATABASE_URL` (SSL) cuando existe, y SQLite local solo como
+respaldo cuando no existe. Las tablas y la API son las mismas
+(`?` → `$1`, `lastInsertRowid` → `RETURNING id`, `AUTOINCREMENT` →
+`SERIAL`). No es un cambio de diseño.
 
 ### Alternativas (por qué no se eligieron para pruebas)
 
@@ -181,13 +247,6 @@ $0.30/GB de disco de la base). El workspace Hobby de Render es $0.
   en disco, con respaldo diario del archivo `barberia.db`. Más barato
   en pago, pero hay que administrar el servidor.
 
-### Pasar a Postgres (cuando haya varios barberos pagando)
-
-El código usa SQL estándar y `node:sqlite` solo en `server.js`. El cambio
-implica sustituir `DatabaseSync` por `pg` y adaptar las consultas
-(`?` → `$1`, `lastInsertRowid` → `RETURNING id`). No es un cambio de
-diseño: las tablas y la API son las mismas.
-
 ### Dominio
 
 Candidatos de marca (sin comprar nada todavía): **barberx.app**,
@@ -199,10 +258,12 @@ automático. La reserva pública quedaría en
 
 ## Respaldo
 
-- **En Render free (obligatorio antes de cada redeploy):** descarga el
-  CSV de respaldo desde el panel (`GET /api/<slug>/export`, solo dueño:
-  reservas, servicios y horarios bloqueados).
-- **En local:** `sh scripts/backup.sh` copia `data/barberia.db` a
+- **En producción (Supabase):** los datos ya no se pierden al
+  redeployar. Descarga el CSV de respaldo desde el panel
+  (`GET /api/<slug>/export`, solo dueño: reservas, servicios y
+  horarios bloqueados) antes de un cambio grande. En Supabase
+  también puedes hacer respaldo desde su panel (Database → Backups).
+- **En local (SQLite):** `sh scripts/backup.sh` copia `data/barberia.db` a
   `backups/barberia-YYYYMMDD-HHMMSS.db` (o exporta con
   `sqlite3 data/barberia.db .dump`). No subas `backups/` ni `.env` a Git.
 - En producción, programa un respaldo automático del disco/volumen
@@ -212,8 +273,9 @@ automático. La reserva pública quedaría en
 
 1. **Dominio**: marca elegida **BARBERX**. ¿Cuál candidato? `barberx.app`, `barberx.mx` o `getbarberx.com` (sin comprar todavía).
 2. **Hosting**: elegido **Render Free** para pruebas finales (ver
-   "Despliegue gratis en Render"). Para producción: Starter $7/mes +
-   Postgres $6/mes (+$0.30/GB) ≈ $13/mes, o Persistent Disk $0.25/GB-mes.
+   "Despliegue gratis en Render") + **Supabase gratis** para la base
+   (ver "Base de datos gratis en Supabase"). Para producción: Starter
+   $7/mes, base Supabase gratis ($0) ≈ $7/mes en total.
 3. **Precio**: ¿se mantiene lo sugerido ($999 instalación + $349/mes)?
 4. **Primer piloto**: ¿qué barbero? Se necesitan sus datos reales
    (nombre, teléfono, horarios, servicios con precio y duración, barberos).
