@@ -285,6 +285,7 @@ async function slotFree(shop, date, barberId, startMin, endMin) {
 function validateBookingDate(shop, date, startTime, opts = {}) {
   const { todayStr, nowMin } = shopNow();
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return 'Fecha inválida';
+  if (startTime && !isTime(startTime)) return 'Hora inválida';
   if (date < todayStr) return 'No se puede reservar en una fecha pasada';
   const base = new Date(todayStr + 'T12:00:00'); base.setDate(base.getDate() + shop.booking_window_days);
   const maxStr = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-${String(base.getDate()).padStart(2, '0')}`;
@@ -307,7 +308,9 @@ function validateBookingDate(shop, date, startTime, opts = {}) {
 async function createBooking(shop, { serviceId, barberId, clientName, clientPhone, date, startTime, notes, userId, auditAction, auditUserId }) {
   return withBookingLock(`shop:${shop.id}`, async () => {
     const svc = await db.get('SELECT * FROM services WHERE id=? AND shop_id=?', serviceId, shop.id);
-    if (!svc) return { ok: false, status: 400, error: 'Servicio no encontrado' };
+    if (!svc || svc.active === 0) return { ok: false, status: 400, error: 'Servicio no encontrado' };
+    const brb = await db.get('SELECT * FROM barbers WHERE id=? AND shop_id=?', barberId, shop.id);
+    if (!brb || brb.active === 0) return { ok: false, status: 400, error: 'Barbero no encontrado' };
     const startMin = toMin(startTime), endMin = startMin + svc.duration_minutes;
     if (startMin < toMin(shop.open_time) || endMin > toMin(shop.close_time)) return { ok: false, status: 400, error: 'Fuera del horario de la barbería' };
     // Reintento idempotente: si esta misma persona ya tiene una cita activa
@@ -370,9 +373,23 @@ function auth(req, res, next) {
   const h = req.headers.authorization || '';
   const token = h.startsWith('Bearer ') ? h.slice(7) : null;
   if (!token) return res.status(401).json({ ok: false, error: 'Falta sesión' });
-  try { req.user = jwt.verify(token, JWT_SECRET); next(); }
+  let payload;
+  try { payload = jwt.verify(token, JWT_SECRET); }
   catch { return res.status(401).json({ ok: false, error: 'Sesión inválida' }); }
+  // La sesión solo vale para su propia barbería y mientras el usuario
+  // siga activo: una cuenta desactivada por el dueño no puede seguir
+  // entrando con un token viejo, y un token de otra barbería no abre esta.
+  db.get('SELECT * FROM users WHERE id=?', payload.id).then((u) => {
+    if (!u || !u.active) return res.status(401).json({ ok: false, error: 'Sesión inválida' });
+    if (req.params.slug && payload.slug !== req.params.slug) return res.status(403).json({ ok: false, error: 'Sin permiso' });
+    req.user = payload; next();
+  }).catch(next);
 }
+// Validadores comunes (el servidor es la fuente de verdad; el panel solo
+// muestra estos mensajes en español, nunca un genérico).
+function isTime(t) { return typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t); }
+function isPhone(p) { return typeof p === 'string' && /^\d{10}$/.test(p.replace(/[\s-]/g, '')); }
+function isInt(v, min, max) { return Number.isInteger(v) && v >= min && v <= max; }
 function requireRole(...roles) {
   return (req, res, next) => (roles.includes(req.user.role) ? next() : res.status(403).json({ ok: false, error: 'Sin permiso' }));
 }
@@ -387,10 +404,10 @@ app.post('/api/setup', ah(async (req, res) => {
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const count = await db.get('SELECT CAST(COUNT(*) AS INTEGER) AS c FROM users WHERE shop_id=?', shop.id);
   if (count.c > 0) return res.status(400).json({ ok: false, error: 'Ya existe una cuenta de dueño' });
-  if (!username || !password || password.length < 6) return res.status(400).json({ ok: false, error: 'Usuario y contraseña (mín. 6 caracteres)' });
+  if (!username || !(username || '').trim() || !password || password.length < 6) return res.status(400).json({ ok: false, error: 'Usuario y contraseña (mín. 6 caracteres)' });
   const hash = bcrypt.hashSync(password, 10);
   const r = await db.run('INSERT INTO users (shop_id,username,display_name,role,password_hash,created_at) VALUES (?,?,?,?,?,?)',
-    shop.id, username, displayName || username, 'dueno', hash, nowIso());
+    shop.id, (username || '').trim(), (displayName || '').trim() || (username || '').trim(), 'dueno', hash, nowIso());
   await audit(shop.id, Number(r.id), 'setup_dueno', username);
   res.json({ ok: true, message: 'Cuenta de dueño creada. Ya puedes entrar al panel.' });
 }));
@@ -420,13 +437,23 @@ app.post('/api/:slug/register', ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const { username, password, displayName, phone } = req.body || {};
-  if (!username || !password || password.length < 6) return res.status(400).json({ ok: false, error: 'Usuario y contraseña (mín. 6 caracteres)' });
-  const exists = await db.get('SELECT id FROM users WHERE shop_id=? AND username=?', shop.id, username);
+  if (!username || !(username || '').trim() || (username || '').trim().length < 3) return res.status(400).json({ ok: false, error: 'El usuario debe tener al menos 3 caracteres' });
+  if (!password || password.length < 6) return res.status(400).json({ ok: false, error: 'La contraseña debe tener al menos 6 caracteres' });
+  if (phone && !isPhone(phone)) return res.status(400).json({ ok: false, error: 'El WhatsApp debe tener 10 dígitos' });
+  const uname = (username || '').trim();
+  const exists = await db.get('SELECT id FROM users WHERE shop_id=? AND username=?', shop.id, uname);
   if (exists) return res.status(400).json({ ok: false, error: 'Ese usuario ya existe' });
-  const r = await db.run('INSERT INTO users (shop_id,username,display_name,phone,role,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',
-    shop.id, username, displayName || username, phone || '', 'cliente', bcrypt.hashSync(password, 10), nowIso());
-  const token = jwt.sign({ id: Number(r.id), shopId: shop.id, slug: shop.slug, username, role: 'cliente', barberId: null, displayName: displayName || username, phone: phone || '' }, JWT_SECRET, { expiresIn: '30d' });
-  res.json({ ok: true, token, user: { id: Number(r.id), username, displayName: displayName || username, role: 'cliente', phone: phone || '' } });
+  let r;
+  try {
+    r = await db.run('INSERT INTO users (shop_id,username,display_name,phone,role,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',
+      shop.id, uname, (displayName || '').trim() || uname, (phone || '').replace(/[\s-]/g, ''), 'cliente', bcrypt.hashSync(password, 10), nowIso());
+  } catch (e) {
+    if (isDupError(e)) return res.status(400).json({ ok: false, error: 'Ese usuario ya existe' });
+    throw e;
+  }
+  const dname = (displayName || '').trim() || uname;
+  const token = jwt.sign({ id: Number(r.id), shopId: shop.id, slug: shop.slug, username: uname, role: 'cliente', barberId: null, displayName: dname, phone: (phone || '').replace(/[\s-]/g, '') }, JWT_SECRET, { expiresIn: '30d' });
+  res.json({ ok: true, token, user: { id: Number(r.id), username: uname, displayName: dname, role: 'cliente', phone: (phone || '').replace(/[\s-]/g, '') } });
 }));
 
 // ----- Página pública: datos de la barbería + disponibilidad -----
@@ -452,7 +479,9 @@ app.post('/api/public/:slug/book', ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const { serviceId, barberId, clientName, clientPhone, date, startTime, notes } = req.body || {};
-  if (!clientName || !serviceId || !barberId || !date || !startTime) return res.status(400).json({ ok: false, error: 'Faltan datos de la reserva' });
+  if (!clientName || !(clientName || '').trim() || !serviceId || !barberId || !date || !startTime) return res.status(400).json({ ok: false, error: 'Faltan datos de la reserva' });
+  if (!isTime(startTime)) return res.status(400).json({ ok: false, error: 'Hora inválida' });
+  if (clientPhone && !isPhone(clientPhone)) return res.status(400).json({ ok: false, error: 'El WhatsApp debe tener 10 dígitos' });
   const err = validateBookingDate(shop, date, startTime);
   if (err) return res.status(400).json({ ok: false, error: err });
   const r = await createBooking(shop, { serviceId, barberId, clientName, clientPhone, date, startTime, notes, auditAction: 'reserva_publica' });
@@ -487,7 +516,7 @@ app.get('/api/:slug/shop', auth, ah(async (req, res) => {
     packages: await all('SELECT * FROM packages WHERE shop_id=?'),
     waitlist: await all('SELECT * FROM waitlist WHERE shop_id=?'),
     payments: await all('SELECT * FROM payments WHERE shop_id=?'),
-    remindersSent: await db.all('SELECT booking_id, kind FROM reminder_marks'),
+    remindersSent: await db.all('SELECT rm.booking_id, rm.kind FROM reminder_marks rm JOIN bookings b ON b.id=rm.booking_id WHERE b.shop_id=?', shop.id),
     users: req.user.role === 'dueno' ? await all('SELECT id,username,display_name,phone,role,barber_id,active,created_at FROM users WHERE shop_id=?') : [],
   });
 }));
@@ -497,6 +526,11 @@ app.post('/api/:slug/blocks', auth, requireRole('dueno'), ah(async (req, res) =>
   const shop = await shopBySlug(req.params.slug);
   const { barberId, date, weekday, startTime, endTime, reason } = req.body || {};
   if (!date && weekday === undefined && weekday === null) return res.status(400).json({ ok: false, error: 'Indica fecha, día de semana o diario' });
+  if (date && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < shopNow().todayStr)) return res.status(400).json({ ok: false, error: 'Fecha de bloqueo inválida o pasada' });
+  if (weekday !== undefined && weekday !== null && !isInt(weekday, 0, 6)) return res.status(400).json({ ok: false, error: 'Día de semana inválido' });
+  if ((startTime && !isTime(startTime)) || (endTime && !isTime(endTime))) return res.status(400).json({ ok: false, error: 'Hora de bloqueo inválida' });
+  if (startTime && endTime && toMin(endTime) <= toMin(startTime)) return res.status(400).json({ ok: false, error: 'La hora de fin debe ser después de la de inicio' });
+  if (barberId) { const b = await db.get('SELECT * FROM barbers WHERE id=? AND shop_id=? AND active=1', barberId, shop.id); if (!b) return res.status(400).json({ ok: false, error: 'Barbero no encontrado' }); }
   const r = await db.run('INSERT INTO schedule_blocks (shop_id,barber_id,date,weekday,start_time,end_time,reason,created_at) VALUES (?,?,?,?,?,?,?,?)',
     shop.id, barberId || null, date || '', weekday ?? null, startTime || '', endTime || '', reason || '', nowIso());
   // Aviso: citas ya reservadas dentro del bloqueo (NO se cancelan solas).
@@ -525,6 +559,11 @@ app.post('/api/:slug/bookings', auth, ah(async (req, res) => {
     if (!clientName) clientName = req.user.displayName || '';
     if (!clientPhone) clientPhone = req.user.phone || '';
   }
+  // El barbero solo reserva en su propia agenda.
+  if (req.user.role === 'barbero' && Number(barberId) !== Number(req.user.barberId)) return res.status(403).json({ ok: false, error: 'Solo puedes reservar en tu agenda' });
+  if (!clientName || !(clientName || '').trim() || !serviceId || !barberId || !date || !startTime) return res.status(400).json({ ok: false, error: 'Faltan datos de la reserva' });
+  if (!isTime(startTime)) return res.status(400).json({ ok: false, error: 'Hora inválida' });
+  if (clientPhone && !isPhone(clientPhone)) return res.status(400).json({ ok: false, error: 'El WhatsApp debe tener 10 dígitos' });
   const err = validateBookingDate(shop, date, startTime);
   if (err) return res.status(400).json({ ok: false, error: err });
   const r = await createBooking(shop, { serviceId, barberId, clientName, clientPhone, date, startTime, notes, userId: req.user.role === 'cliente' ? req.user.id : null });
@@ -543,6 +582,9 @@ app.patch('/api/:slug/bookings/:id', auth, ah(async (req, res) => {
   }
   const { status } = req.body || {};
   if (!['pendiente', 'confirmada', 'atendida', 'cancelada', 'no_llego'].includes(status)) return res.status(400).json({ ok: false, error: 'Estado inválido' });
+  // El cliente final solo puede cancelar su propia cita; marcarla como
+  // atendida o confirmada es trabajo del dueño o del barbero.
+  if (req.user.role === 'cliente' && status !== 'cancelada') return res.status(403).json({ ok: false, error: 'Solo puedes cancelar tu cita' });
   await db.run('UPDATE bookings SET status=? WHERE id=?', status, b.id);
   await audit(shop.id, req.user.id, 'cambiar_estado_reserva', `#${b.id} -> ${status}`);
   res.json({ ok: true });
@@ -558,6 +600,12 @@ app.post('/api/:slug/payments', auth, requireRole('dueno', 'barbero'), ah(async 
   const shop = await shopBySlug(req.params.slug);
   const { bookingId, kind, method, amountCents, tipCents } = req.body || {};
   if (!['anticipo', 'pago', 'reembolso'].includes(kind)) return res.status(400).json({ ok: false, error: 'Tipo de pago inválido' });
+  if (!['efectivo', 'tarjeta', 'transferencia'].includes(method || 'efectivo')) return res.status(400).json({ ok: false, error: 'Método de pago inválido' });
+  if (!isInt(amountCents, 1, 100000000)) return res.status(400).json({ ok: false, error: 'El monto debe ser mayor a $0' });
+  if (tipCents !== undefined && !isInt(tipCents, 0, 100000000)) return res.status(400).json({ ok: false, error: 'La propina no es válida' });
+  const bk = await db.get('SELECT * FROM bookings WHERE id=? AND shop_id=?', bookingId, shop.id);
+  if (!bk) return res.status(404).json({ ok: false, error: 'Reserva no encontrada' });
+  if (req.user.role === 'barbero' && bk.barber_id !== req.user.barberId) return res.status(403).json({ ok: false, error: 'No es tu cita' });
   await db.run('INSERT INTO payments (shop_id,booking_id,kind,method,amount_cents,tip_cents,created_at) VALUES (?,?,?,?,?,?,?)',
     shop.id, bookingId, kind, method || 'efectivo', amountCents || 0, tipCents || 0, nowIso());
   await audit(shop.id, req.user.id, 'pago', `#${bookingId} ${kind} $${money(amountCents || 0)}`);
@@ -569,6 +617,9 @@ app.patch('/api/:slug/waitlist/:id', auth, requireRole('dueno', 'barbero'), ah(a
   const shop = await shopBySlug(req.params.slug);
   const { status } = req.body || {};
   if (!['esperando', 'avisado', 'reservado', 'cancelado'].includes(status)) return res.status(400).json({ ok: false, error: 'Estado inválido' });
+  const item = await db.get('SELECT * FROM waitlist WHERE id=? AND shop_id=?', req.params.id, shop.id);
+  if (!item) return res.status(404).json({ ok: false, error: 'No encontrado en lista de espera' });
+  if (req.user.role === 'barbero' && item.barber_id && item.barber_id !== req.user.barberId) return res.status(403).json({ ok: false, error: 'No es tu lista de espera' });
   await db.run('UPDATE waitlist SET status=? WHERE id=? AND shop_id=?', status, req.params.id, shop.id);
   res.json({ ok: true });
 }));
@@ -580,6 +631,7 @@ app.post('/api/:slug/reminders', auth, requireRole('dueno', 'barbero'), ah(async
   if (!['24h', '1h'].includes(kind)) return res.status(400).json({ ok: false, error: 'Tipo inválido' });
   const b = await db.get('SELECT * FROM bookings WHERE id=? AND shop_id=?', bookingId, shop.id);
   if (!b) return res.status(404).json({ ok: false, error: 'Reserva no encontrada' });
+  if (req.user.role === 'barbero' && b.barber_id !== req.user.barberId) return res.status(403).json({ ok: false, error: 'No es tu cita' });
   await db.run('INSERT OR IGNORE INTO reminder_marks (booking_id, kind, sent_at) VALUES (?,?,?)', bookingId, kind, nowIso());
   res.json({ ok: true });
 }));
@@ -589,8 +641,15 @@ app.post('/api/:slug/waitlist', ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const { clientName, clientPhone, date, serviceId, barberId } = req.body || {};
+  if (!clientName || !(clientName || '').trim()) return res.status(400).json({ ok: false, error: 'Pon el nombre del cliente' });
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ ok: false, error: 'Fecha inválida' });
+  const dateErr = validateBookingDate(shop, date, shop.open_time, { checkPastTime: false });
+  if (dateErr) return res.status(400).json({ ok: false, error: dateErr });
+  if (clientPhone && !isPhone(clientPhone)) return res.status(400).json({ ok: false, error: 'El WhatsApp debe tener 10 dígitos' });
+  if (serviceId) { const s = await db.get('SELECT * FROM services WHERE id=? AND shop_id=? AND active=1', serviceId, shop.id); if (!s) return res.status(400).json({ ok: false, error: 'Servicio no encontrado' }); }
+  if (barberId) { const b = await db.get('SELECT * FROM barbers WHERE id=? AND shop_id=? AND active=1', barberId, shop.id); if (!b) return res.status(400).json({ ok: false, error: 'Barbero no encontrado' }); }
   await db.run('INSERT INTO waitlist (shop_id,client_name,client_phone,date,service_id,barber_id,created_at) VALUES (?,?,?,?,?,?,?)',
-    shop.id, clientName, clientPhone || '', date, serviceId || null, barberId || null, nowIso());
+    shop.id, (clientName || '').trim(), (clientPhone || '').replace(/[\s-]/g, ''), date, serviceId || null, barberId || null, nowIso());
   res.json({ ok: true });
 }));
 
@@ -598,6 +657,13 @@ app.post('/api/:slug/waitlist', ah(async (req, res) => {
 app.patch('/api/:slug/settings', auth, requireRole('dueno'), ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   const { bookingWindowDays, minLeadHours, openTime, closeTime, depositPercent } = req.body || {};
+  if (bookingWindowDays !== undefined && !isInt(bookingWindowDays, 1, 365)) return res.status(400).json({ ok: false, error: 'La ventana de reserva debe ser de 1 a 365 días' });
+  if (minLeadHours !== undefined && !isInt(minLeadHours, 0, 72)) return res.status(400).json({ ok: false, error: 'La anticipación mínima debe ser de 0 a 72 horas' });
+  if (openTime !== undefined && !isTime(openTime)) return res.status(400).json({ ok: false, error: 'Hora de apertura inválida' });
+  if (closeTime !== undefined && !isTime(closeTime)) return res.status(400).json({ ok: false, error: 'Hora de cierre inválida' });
+  const open = openTime || shop.open_time, close = closeTime || shop.close_time;
+  if (toMin(close) <= toMin(open)) return res.status(400).json({ ok: false, error: 'La hora de cierre debe ser después de la de apertura' });
+  if (depositPercent !== undefined && !isInt(depositPercent, 0, 100)) return res.status(400).json({ ok: false, error: 'El anticipo debe ser de 0 a 100%' });
   await db.run('UPDATE shops SET booking_window_days=COALESCE(?,?,booking_window_days), min_lead_hours=COALESCE(?,?,min_lead_hours), open_time=COALESCE(?,?,open_time), close_time=COALESCE(?,?,close_time), deposit_percent=COALESCE(?,?,deposit_percent) WHERE id=?',
     bookingWindowDays ?? null, bookingWindowDays ?? null, minLeadHours ?? null, minLeadHours ?? null, openTime ?? null, openTime ?? null, closeTime ?? null, closeTime ?? null, depositPercent ?? null, depositPercent ?? null, shop.id);
   res.json({ ok: true });
@@ -607,12 +673,18 @@ app.patch('/api/:slug/settings', auth, requireRole('dueno'), ah(async (req, res)
 app.post('/api/:slug/services', auth, requireRole('dueno'), ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   const { name, description, priceCents, durationMinutes } = req.body || {};
-  const r = await db.run('INSERT INTO services (shop_id,name,description,price_cents,duration_minutes) VALUES (?,?,?,?,?)', shop.id, name, description || '', priceCents, durationMinutes);
+  if (!name || !(name || '').trim()) return res.status(400).json({ ok: false, error: 'Pon el nombre del servicio' });
+  if (!isInt(priceCents, 0, 100000000)) return res.status(400).json({ ok: false, error: 'El precio no es válido' });
+  if (!isInt(durationMinutes, 1, 240)) return res.status(400).json({ ok: false, error: 'La duración debe ser de 1 a 240 minutos' });
+  const r = await db.run('INSERT INTO services (shop_id,name,description,price_cents,duration_minutes) VALUES (?,?,?,?,?)', shop.id, (name || '').trim(), description || '', priceCents, durationMinutes);
   res.json({ ok: true, id: Number(r.id) });
 }));
 app.patch('/api/:slug/services/:id', auth, requireRole('dueno'), ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   const { name, description, priceCents, durationMinutes } = req.body || {};
+  if (name !== undefined && !(name || '').trim()) return res.status(400).json({ ok: false, error: 'Pon el nombre del servicio' });
+  if (priceCents !== undefined && !isInt(priceCents, 0, 100000000)) return res.status(400).json({ ok: false, error: 'El precio no es válido' });
+  if (durationMinutes !== undefined && !isInt(durationMinutes, 1, 240)) return res.status(400).json({ ok: false, error: 'La duración debe ser de 1 a 240 minutos' });
   await db.run('UPDATE services SET name=COALESCE(?,?,name), description=COALESCE(?,?,description), price_cents=COALESCE(?,?,price_cents), duration_minutes=COALESCE(?,?,duration_minutes) WHERE id=? AND shop_id=?',
     name ?? null, name ?? null, description ?? null, description ?? null, priceCents ?? null, priceCents ?? null, durationMinutes ?? null, durationMinutes ?? null, req.params.id, shop.id);
   res.json({ ok: true });
@@ -625,12 +697,14 @@ app.delete('/api/:slug/services/:id', auth, requireRole('dueno'), ah(async (req,
 app.post('/api/:slug/barbers', auth, requireRole('dueno'), ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   const { name, specialty } = req.body || {};
-  const r = await db.run('INSERT INTO barbers (shop_id,name,specialty) VALUES (?,?,?)', shop.id, name, specialty || '');
+  if (!name || !(name || '').trim()) return res.status(400).json({ ok: false, error: 'Pon el nombre del barbero' });
+  const r = await db.run('INSERT INTO barbers (shop_id,name,specialty) VALUES (?,?,?)', shop.id, (name || '').trim(), specialty || '');
   res.json({ ok: true, id: Number(r.id) });
 }));
 app.patch('/api/:slug/barbers/:id', auth, requireRole('dueno'), ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   const { name, specialty } = req.body || {};
+  if (name !== undefined && !(name || '').trim()) return res.status(400).json({ ok: false, error: 'Pon el nombre del barbero' });
   await db.run('UPDATE barbers SET name=COALESCE(?,?,name), specialty=COALESCE(?,?,specialty) WHERE id=? AND shop_id=?',
     name ?? null, name ?? null, specialty ?? null, specialty ?? null, req.params.id, shop.id);
   res.json({ ok: true });
@@ -644,9 +718,35 @@ app.post('/api/:slug/users', auth, requireRole('dueno'), ah(async (req, res) => 
   const shop = await shopBySlug(req.params.slug);
   const { username, password, displayName, role, barberId } = req.body || {};
   if (!['barbero', 'cliente', 'dueno'].includes(role)) return res.status(400).json({ ok: false, error: 'Rol inválido' });
-  const r = await db.run('INSERT INTO users (shop_id,username,display_name,role,barber_id,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',
-    shop.id, username, displayName || username, role, barberId || null, bcrypt.hashSync(password, 10), nowIso());
-  res.json({ ok: true, id: Number(r.id) });
+  const user = (username || '').trim();
+  if (!user) return res.status(400).json({ ok: false, error: 'Pon un nombre de usuario' });
+  if (!password || password.length < 6) return res.status(400).json({ ok: false, error: 'La contraseña debe tener al menos 6 caracteres' });
+  if (role === 'barbero' && !barberId) return res.status(400).json({ ok: false, error: 'Elige a qué barbero corresponde este usuario' });
+  const exists = await db.get('SELECT id FROM users WHERE shop_id=? AND username=?', shop.id, user);
+  if (exists) return res.status(400).json({ ok: false, error: `El usuario "${user}" ya existe, elige otro nombre de usuario` });
+  try {
+    const r = await db.run('INSERT INTO users (shop_id,username,display_name,role,barber_id,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',
+      shop.id, user, (displayName || '').trim() || user, role, barberId || null, bcrypt.hashSync(password, 10), nowIso());
+    res.json({ ok: true, id: Number(r.id) });
+  } catch (e) {
+    if (isDupError(e)) return res.status(400).json({ ok: false, error: `El usuario "${user}" ya existe, elige otro nombre de usuario` });
+    throw e;
+  }
+}));
+
+// Borrar usuario (solo dueño): se desactiva, no se borra de la base, y sus
+// citas quedan como están. No se puede borrar la propia cuenta ni al único dueño.
+app.delete('/api/:slug/users/:id', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
+  const target = await db.get('SELECT * FROM users WHERE id=? AND shop_id=?', req.params.id, shop.id);
+  if (!target) return res.status(404).json({ ok: false, error: 'Usuario no encontrado' });
+  if (Number(target.id) === Number(req.user.id)) return res.status(400).json({ ok: false, error: 'No puedes borrar tu propia cuenta' });
+  if (target.role === 'dueno') {
+    const owners = await db.get(`SELECT CAST(COUNT(*) AS INTEGER) AS c FROM users WHERE shop_id=? AND role='dueno' AND active=1`, shop.id);
+    if (owners.c <= 1) return res.status(400).json({ ok: false, error: 'No puedes borrar al único dueño' });
+  }
+  await db.run('UPDATE users SET active=0 WHERE id=? AND shop_id=?', req.params.id, shop.id);
+  res.json({ ok: true });
 }));
 
 // Reportes simples
@@ -700,6 +800,9 @@ app.get('/b/:slug', (req, res) => res.sendFile(path.join(__dirname, 'public', 'i
 app.use((err, req, res, next) => {
   console.error('Error:', err && err.message);
   if (res.headersSent) return next(err);
+  // Un duplicado que se coló por carrera entre dos peticiones no es un
+  // error del servidor: es un dato repetido y se dice así.
+  if (isDupError(err)) return res.status(400).json({ ok: false, error: 'Ese dato ya existe, revisa que no esté repetido' });
   res.status(500).json({ ok: false, error: 'Error del servidor, inténtalo de nuevo' });
 });
 
