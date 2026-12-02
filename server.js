@@ -178,6 +178,15 @@ async function initSchema() {
     (m, t) => `CREATE TABLE IF NOT EXISTS ${t} (\n  ${idDef}`
   );
   await db.exec(USE_PG ? ddl : 'PRAGMA foreign_keys = ON;\n' + ddl);
+  // Red de seguridad anti-duplicados: mismo barbero, misma fecha y misma
+  // hora de inicio no puede repetirse mientras la cita siga activa. Las
+  // canceladas y las de no llegó quedan fuera, así que ese hueco se libera.
+  // Si la base ya trae duplicados viejos, el índice no se crea y se avisa
+  // en el log, pero el servidor sigue arrancando (el candado de arriba ya
+  // evita que se creen más).
+  try {
+    await db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_no_dup ON bookings (shop_id, barber_id, date, start_time) WHERE status NOT IN ('cancelada', 'no_llego')`);
+  } catch (e) { console.error('No se pudo crear el índice anti-duplicados:', e.message); }
 }
 
 const nowIso = () => new Date().toISOString();
@@ -224,6 +233,31 @@ async function audit(shopId, userId, action, detail = '') {
 }
 function toMin(t) { const [h, m] = t.split(':').map(Number); return h * 60 + m; }
 function overlaps(aStart, aEnd, bStart, bEnd) { return aStart < bEnd && bStart < aEnd; }
+// Hora de la barbería (Monterrey). El servidor en Render corre en UTC, así
+// que usar su hora local mentía 6 horas: una cita de hoy a las 10:00 se veía
+// como pasada (o futura) según la hora del servidor, no la del cliente.
+const SHOP_TZ = 'America/Monterrey';
+function shopNow() {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: SHOP_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
+  const get = (t) => parts.find((p) => p.type === t).value;
+  return { todayStr: `${get('year')}-${get('month')}-${get('day')}`, nowMin: Number(get('hour')) * 60 + Number(get('minute')) };
+}
+// Candado en memoria por barbería: las reservas de una misma barbería se
+// revisan e insertan de una en una. Sin esto, 10 peticiones a la vez leían
+// el hueco como libre antes de que ninguna insertara, y se duplicaban (o
+// se perdían al chocar). Render corre una sola instancia, así que basta;
+// el índice único de abajo es la red de seguridad entre procesos.
+const bookingLocks = new Map();
+function withBookingLock(key, fn) {
+  const prev = bookingLocks.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  bookingLocks.set(key, run.catch(() => {}));
+  return run;
+}
+function isDupError(e) {
+  const msg = String((e && e.message) || e || '');
+  return (e && e.code === '23505') || /duplicate key|UNIQUE constraint|UNIQUE constraint failed/i.test(msg);
+}
 function blockApplies(b, date, barberId) {
   // Bloqueo por fecha específica, semanal (weekday) o diario (sin fecha ni weekday).
   if (b.barber_id && b.barber_id !== barberId) return false;
@@ -248,28 +282,70 @@ async function slotFree(shop, date, barberId, startMin, endMin) {
   }
   return { ok: true };
 }
-function validateBookingDate(shop, date, startTime) {
-  const today = new Date(); const yyyy = today.getFullYear(), mm = String(today.getMonth() + 1).padStart(2, '0'), dd = String(today.getDate()).padStart(2, '0');
-  const todayStr = `${yyyy}-${mm}-${dd}`;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return 'Fecha inválida';
+function validateBookingDate(shop, date, startTime, opts = {}) {
+  const { todayStr, nowMin } = shopNow();
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return 'Fecha inválida';
   if (date < todayStr) return 'No se puede reservar en una fecha pasada';
-  const max = new Date(today); max.setDate(max.getDate() + shop.booking_window_days);
-  const maxStr = `${max.getFullYear()}-${String(max.getMonth() + 1).padStart(2, '0')}-${String(max.getDate()).padStart(2, '0')}`;
+  const base = new Date(todayStr + 'T12:00:00'); base.setDate(base.getDate() + shop.booking_window_days);
+  const maxStr = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-${String(base.getDate()).padStart(2, '0')}`;
   if (date > maxStr) return `Solo se puede reservar hasta ${shop.booking_window_days} días adelante`;
   const weekday = new Date(date + 'T12:00:00').getDay();
   if (!JSON.parse(shop.open_days).includes(weekday)) return 'Ese día la barbería está cerrada';
-  if (shop.min_lead_hours > 0 && date === todayStr) {
-    const nowMin = today.getHours() * 60 + today.getMinutes();
-    if (toMin(startTime) - nowMin < shop.min_lead_hours * 60) return `Reserva con al menos ${shop.min_lead_hours} h de anticipación`;
+  if (date === todayStr && opts.checkPastTime !== false) {
+    // Antes solo se revisaba la fecha, no la hora: hoy a las 09:00 se podía
+    // reservar a las 12:00 porque min_lead_hours es 0. Ahora la hora pasada
+    // siempre se rechaza, y la anticipación mínima se respeta cuando existe.
+    if (toMin(startTime) <= nowMin) return 'Esa hora ya pasó, elige una hora futura';
+    if (shop.min_lead_hours > 0 && toMin(startTime) - nowMin < shop.min_lead_hours * 60) return `Reserva con al menos ${shop.min_lead_hours} h de anticipación`;
   }
   return null;
+}
+// Crea una reserva de forma atómica: revisar el hueco e insertar van dentro
+// del candado de la barbería, así que dos peticiones a la vez no pueden ver
+// el mismo hueco libre. Si aun así la base choca (índice único), se devuelve
+// 409 en vez de 500: la cita no se pierde, solo se avisa que ya está ocupada.
+async function createBooking(shop, { serviceId, barberId, clientName, clientPhone, date, startTime, notes, userId, auditAction, auditUserId }) {
+  return withBookingLock(`shop:${shop.id}`, async () => {
+    const svc = await db.get('SELECT * FROM services WHERE id=? AND shop_id=?', serviceId, shop.id);
+    if (!svc) return { ok: false, status: 400, error: 'Servicio no encontrado' };
+    const startMin = toMin(startTime), endMin = startMin + svc.duration_minutes;
+    if (startMin < toMin(shop.open_time) || endMin > toMin(shop.close_time)) return { ok: false, status: 400, error: 'Fuera del horario de la barbería' };
+    // Reintento idempotente: si esta misma persona ya tiene una cita activa
+    // en ese mismo hueco (mismo barbero, fecha, hora, nombre y teléfono),
+    // no se crea otra ni se devuelve error: se devuelve la cita que ya
+    // existe. Así, si la primera respuesta se perdió en la red y el cliente
+    // reintenta, no duplica ni ve un 409 confuso.
+    if ((clientPhone || '').trim()) {
+      const existing = await db.get(`SELECT * FROM bookings WHERE shop_id=? AND barber_id=? AND date=? AND start_time=? AND client_name=? AND client_phone=? AND status NOT IN ('cancelada','no_llego')`, shop.id, barberId, date, startTime, clientName, clientPhone);
+      if (existing) return { ok: true, id: Number(existing.id), already: true };
+    }
+    const free = await slotFree(shop, date, barberId, startMin, endMin);
+    if (!free.ok) return { ok: false, status: 409, error: free.reason };
+    try {
+      const r = await db.run(`INSERT INTO bookings (shop_id,service_id,barber_id,client_name,client_phone,user_id,date,start_time,duration_minutes,price_cents,status,notes,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,'pendiente',?,?)`, shop.id, serviceId, barberId, clientName, clientPhone || '', userId || null, date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
+      // El registro de auditoría no debe tumbar la reserva: si falla, se
+      // avisa en el log y la cita queda creada igual.
+      if (auditAction) { try { await audit(shop.id, auditUserId || null, auditAction, `${clientName} ${date} ${startTime}`); } catch (e) { console.error('Audit falló, reserva creada igual:', e.message); } }
+      return { ok: true, id: Number(r.id) };
+    } catch (e) {
+      if (isDupError(e)) return { ok: false, status: 409, error: 'Esa hora ya está ocupada' };
+      throw e;
+    }
+  });
 }
 async function availability(shop, date) {
   const services = await db.all('SELECT * FROM services WHERE shop_id=? AND active=1', shop.id);
   const barbers = await db.all('SELECT * FROM barbers WHERE shop_id=? AND active=1', shop.id);
+  // Hoy, las horas ya pasadas (y las que no cumplen la anticipación mínima)
+  // ni siquiera se ofrecen: antes salían como libres y al confirmar daban
+  // error, o peor, dejaban reservar en el pasado.
+  const { todayStr, nowMin } = shopNow();
+  const leadMin = shop.min_lead_hours > 0 ? shop.min_lead_hours * 60 : 0;
   const slots = [];
   const start = toMin(shop.open_time), end = toMin(shop.close_time);
   for (let t = start; t + shop.slot_minutes <= end; t += shop.slot_minutes) {
+    if (date === todayStr && (t <= nowMin || t - nowMin < leadMin)) continue;
     const hh = String(Math.floor(t / 60)).padStart(2, '0'), mm = String(t % 60).padStart(2, '0');
     slots.push(`${hh}:${mm}`);
   }
@@ -363,7 +439,10 @@ app.get('/api/public/:slug/availability', ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   if (!shop) return res.status(404).json({ ok: false, error: 'Barbería no encontrada' });
   const date = req.query.date;
-  const err = date ? validateBookingDate(shop, date, shop.open_time) : 'Falta fecha';
+  // Aquí solo se valida la fecha (pasada, cerrada, fuera de ventana): la
+  // hora se filtra dentro de availability(), si no hoy entero daría error
+  // en cuanto pasara la hora de apertura.
+  const err = date ? validateBookingDate(shop, date, shop.open_time, { checkPastTime: false }) : 'Falta fecha';
   if (err) return res.status(400).json({ ok: false, error: err });
   res.json({ ok: true, ...(await availability(shop, date)) });
 }));
@@ -376,16 +455,9 @@ app.post('/api/public/:slug/book', ah(async (req, res) => {
   if (!clientName || !serviceId || !barberId || !date || !startTime) return res.status(400).json({ ok: false, error: 'Faltan datos de la reserva' });
   const err = validateBookingDate(shop, date, startTime);
   if (err) return res.status(400).json({ ok: false, error: err });
-  const svc = await db.get('SELECT * FROM services WHERE id=? AND shop_id=?', serviceId, shop.id);
-  if (!svc) return res.status(400).json({ ok: false, error: 'Servicio no encontrado' });
-  const startMin = toMin(startTime), endMin = startMin + svc.duration_minutes;
-  if (startMin < toMin(shop.open_time) || endMin > toMin(shop.close_time)) return res.status(400).json({ ok: false, error: 'Fuera del horario de la barbería' });
-  const free = await slotFree(shop, date, barberId, startMin, endMin);
-  if (!free.ok) return res.status(409).json({ ok: false, error: free.reason });
-  const r = await db.run(`INSERT INTO bookings (shop_id,service_id,barber_id,client_name,client_phone,date,start_time,duration_minutes,price_cents,status,notes,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,'pendiente',?,?)`, shop.id, serviceId, barberId, clientName, clientPhone || '', date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
-  await audit(shop.id, null, 'reserva_publica', `${clientName} ${date} ${startTime}`);
-  res.json({ ok: true, id: Number(r.id), message: 'Reserva creada. Te esperamos.' });
+  const r = await createBooking(shop, { serviceId, barberId, clientName, clientPhone, date, startTime, notes, auditAction: 'reserva_publica' });
+  if (!r.ok) return res.status(r.status).json({ ok: false, error: r.error });
+  res.json({ ok: true, id: r.id, message: 'Reserva creada. Te esperamos.' });
 }));
 
 // ----- Panel (autenticado) -----
@@ -455,13 +527,9 @@ app.post('/api/:slug/bookings', auth, ah(async (req, res) => {
   }
   const err = validateBookingDate(shop, date, startTime);
   if (err) return res.status(400).json({ ok: false, error: err });
-  const svc = await db.get('SELECT * FROM services WHERE id=? AND shop_id=?', serviceId, shop.id);
-  if (!svc) return res.status(400).json({ ok: false, error: 'Servicio no encontrado' });
-  const free = await slotFree(shop, date, barberId, toMin(startTime), toMin(startTime) + svc.duration_minutes);
-  if (!free.ok) return res.status(409).json({ ok: false, error: free.reason });
-  const r = await db.run(`INSERT INTO bookings (shop_id,service_id,barber_id,client_name,client_phone,user_id,date,start_time,duration_minutes,price_cents,status,notes,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,'pendiente',?,?)`, shop.id, serviceId, barberId, clientName, clientPhone || '', req.user.role === 'cliente' ? req.user.id : null, date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
-  res.json({ ok: true, id: Number(r.id) });
+  const r = await createBooking(shop, { serviceId, barberId, clientName, clientPhone, date, startTime, notes, userId: req.user.role === 'cliente' ? req.user.id : null });
+  if (!r.ok) return res.status(r.status).json({ ok: false, error: r.error });
+  res.json({ ok: true, id: r.id });
 }));
 app.patch('/api/:slug/bookings/:id', auth, ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);

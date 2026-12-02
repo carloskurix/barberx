@@ -81,6 +81,49 @@ async function j(method, path, body, token) {
   r = await j('POST', `/api/public/${SLUG}/book`, { serviceId: 4, barberId: 2, clientName: 'Doble', date: testDate, startTime: '10:00' });
   check('doble reserva rechazada', r.status === 409, `status=${r.status}`);
 
+  // 8b. Hoy, hora pasada debe fallar; hora futura debe pasar. (Antes la
+  // hora pasada se aceptaba porque solo se revisaba la fecha.)
+  {
+    const now = new Date(); const nowMin = now.getHours() * 60 + now.getMinutes();
+    const slot = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+    const pastMin = Math.floor((nowMin - 60) / 30) * 30;
+    if (pastMin >= 540) {
+      r = await j('POST', `/api/public/${SLUG}/book`, { serviceId: 4, barberId: 2, clientName: 'HoyPasada', date: fmt(new Date()), startTime: slot(pastMin) });
+      check('hoy hora pasada rechazada', r.status === 400, `hora=${slot(pastMin)} status=${r.status} ${r.body.error || ''}`);
+    } else { check('hoy hora pasada rechazada (sin hueco pasado hoy, se salta)', true); }
+    const futMin = Math.ceil((nowMin + 120) / 30) * 30;
+    if (futMin <= 1170) {
+      r = await j('POST', `/api/public/${SLUG}/book`, { serviceId: 4, barberId: 2, clientName: 'HoyFutura', date: fmt(new Date()), startTime: slot(futMin) });
+      check('hoy hora futura OK', r.body.ok, `hora=${slot(futMin)} status=${r.status} ${r.body.error || ''}`);
+      if (r.body.ok) await j('DELETE', `/api/${SLUG}/bookings/${r.body.id}`, null, token);
+    } else { check('hoy hora futura OK (ya no hay hueco hoy, se salta)', true); }
+    const av = await j('GET', `/api/public/${SLUG}/availability?date=${fmt(new Date())}`);
+    const pastInAvail = (av.body.free && av.body.free['2'] || []).some((s) => { const [h, m] = s.split(':').map(Number); return h * 60 + m <= nowMin; });
+    check('disponibilidad hoy no ofrece horas pasadas', av.body.ok && !pastInAvail, `libres=${(av.body.free && av.body.free['2'] || []).slice(0, 3).join(',')}`);
+  }
+
+  // 8c. 10 reservas a la vez al MISMO hueco: solo 1 debe entrar.
+  {
+    // Fecha +4 días, movida si cae en domingo (cerrado).
+    const openFrom = (n) => { const dd = new Date(); dd.setDate(dd.getDate() + n); while (dd.getDay() === 0) dd.setDate(dd.getDate() + 1); return fmt(dd); };
+    const d = openFrom(4);
+    const same = await Promise.all(Array.from({ length: 10 }, (_, i) => j('POST', `/api/public/${SLUG}/book`, { serviceId: 4, barberId: 1, clientName: 'Simul' + i, date: d, startTime: '10:00' })));
+    const okN = same.filter((x) => x.body.ok).length;
+    check('10 simultáneas mismo hueco: solo 1 entra', okN === 1, `ok=${okN} statuses=${same.map((x) => x.status).join(',')}`);
+    if (okN === 1) { const id = same.find((x) => x.body.ok).body.id; await j('DELETE', `/api/${SLUG}/bookings/${id}`, null, token); }
+  }
+
+  // 8d. 10 reservas a la vez a huecos DISTINTOS: las 10 deben entrar.
+  {
+    const openFrom = (n) => { const dd = new Date(); dd.setDate(dd.getDate() + n); while (dd.getDay() === 0) dd.setDate(dd.getDate() + 1); return fmt(dd); };
+    const d = openFrom(5);
+    const times = ['09:00', '09:30', '10:00', '10:30', '11:00', '11:30', '12:00', '12:30', '13:00', '13:30'];
+    const diff = await Promise.all(times.map((t, i) => j('POST', `/api/public/${SLUG}/book`, { serviceId: 4, barberId: 1, clientName: 'Dist' + i, date: d, startTime: t })));
+    const okN = diff.filter((x) => x.body.ok).length;
+    check('10 simultáneas huecos distintos: entran las 10', okN === 10, `ok=${okN} statuses=${diff.map((x) => x.status).join(',')} ${diff.filter((x) => !x.body.ok).map((x) => x.body.error || '').join('|')}`);
+    for (const x of diff.filter((x) => x.body.ok)) await j('DELETE', `/api/${SLUG}/bookings/${x.body.id}`, null, token);
+  }
+
   // 9. Marcar recordatorio 24h como enviado (y dos veces: no debe fallar)
   r = await j('POST', `/api/${SLUG}/reminders`, { bookingId, kind: '24h' }, token);
   check('marcar recordatorio 24h', r.body.ok, `status=${r.status} ${r.body.error || ''}`);

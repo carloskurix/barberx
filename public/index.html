@@ -263,10 +263,24 @@ $('book').onclick = async () => {
   if(!selService || !selBarber){ msg.textContent = 'Elige servicio y barbero.'; return; }
   const name = $('name').value.trim();
   if(!name){ msg.textContent = 'Pon tu nombre para reservar.'; return; }
-  const r = await fetch(`/api/public/${slug}/book`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ serviceId: selService, barberId: selBarber, clientName: name, clientPhone: $('phone').value.trim(), date: selDate, startTime: selSlot, notes: $('notes').value.trim() }) });
-  const j = await r.json();
-  if(!j.ok){ msg.textContent = '❌ ' + (j.error || 'No se pudo reservar'); return; }
+  const body = JSON.stringify({ serviceId: selService, barberId: selBarber, clientName: name, clientPhone: $('phone').value.trim(), date: selDate, startTime: selSlot, notes: $('notes').value.trim() });
+  // Reintento solo ante fallos transitorios (sin respuesta o error 500):
+  // un error 400/409 es una respuesta real del servidor y no se reintenta.
+  // Si la primera respuesta se perdió pero la cita sí se guardó, el
+  // servidor devuelve esa misma cita en el reintento, sin duplicarla.
+  let j = null, lastErr = '';
+  for(let attempt = 0; attempt < 2; attempt++){
+    try{
+      const r = await fetch(`/api/public/${slug}/book`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+      j = await r.json().catch(() => ({}));
+      if(r.status < 500) break;
+      lastErr = j.error || 'Error del servidor';
+      j = null;
+    }catch(e){ lastErr = 'No se pudo conectar con el servidor'; j = null; }
+    if(attempt === 0) await new Promise(res => setTimeout(res, 700));
+  }
+  if(!j){ msg.textContent = '❌ ' + (lastErr || 'No se pudo reservar. Revisa si la cita aparece antes de intentarlo de nuevo.'); return; }
+  if(!j.ok){ msg.textContent = '❌ ' + (j.error || 'No se pudo reservar'); if((j.error || '').includes('ocupada')){ selSlot = null; loadAvail(); } return; }
   const svc = avail.services.find(s => s.id === selService) || {};
   const brb = avail.barbers.find(b => b.id === selBarber) || {};
   $('confirmData').innerHTML = `<b>${fmtShort(selDate)} a las ${selSlot}</b><br>${svc.name || ''} con ${brb.name || ''} · ${money(svc.price_cents || 0)}<br>${name}`;
