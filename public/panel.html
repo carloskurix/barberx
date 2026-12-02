@@ -229,6 +229,9 @@ async function load(){
   const j = await api(`/api/${slug}/shop`);
   if(!j.ok){ alert(j.error || 'No se pudo cargar. Vuelve a entrar.'); logout(); return; }
   data = j;
+  // La sesión guardada puede ser anterior al campo phone: completa los
+  // datos del usuario con lo que devuelve el servidor.
+  if(j.me){ user.displayName = j.me.displayName || user.displayName; user.phone = j.me.phone || user.phone || ''; user.id = j.me.id || user.id; saveSession(); }
   renderView();
 }
 function tabsForRole(){
@@ -481,7 +484,13 @@ function renderAgenda(){
 // ---------- RESERVAR (panel) ----------
 function renderReservar(){
   const el = $('view-reservar');
+  // Cliente final: sus datos ya están en su cuenta, no tiene que
+  // escribirlos de nuevo. Dueño/barbero reservan para otros: sin prellenar.
+  const isCliente = user && user.role === 'cliente';
+  const myName = isCliente ? (user.displayName || '') : '';
+  const myPhone = isCliente ? (user.phone || '') : '';
   el.innerHTML = `<h2 class="sec">Reservar cita</h2><p class="dim">${esc(data.shop.name)} · ${data.shop.open_time} a ${data.shop.close_time}</p>
+  ${isCliente ? `<div class="notice">Reservando como <b>${esc(myName)}</b> — tus datos ya están llenos, solo elige servicio, barbero, día y hora.</div>` : ''}
   <div id="rsvForm">
   <section class="card"><h3 class="step">Paso 1 · Servicio</h3><div class="svc-grid" id="rsvServices"></div></section>
   <section class="card"><h3 class="step">Paso 2 · Barbero</h3><div class="pills" id="rsvBarbers"></div></section>
@@ -494,8 +503,8 @@ function renderReservar(){
     <div class="waitbox" id="rsvNoSlot" hidden><h3 class="step">Sin hueco ese día — lista de espera</h3><p class="dim">Se puede unir al cliente a la lista de espera desde la página pública.</p></div>
   </section>
   <section class="card"><h3 class="step">Paso 4 · Datos del cliente final</h3>
-    <label>Nombre <input id="rsvName" placeholder="Nombre y apellido"></label>
-    <label>Teléfono <input id="rsvPhone" placeholder="10 dígitos"></label>
+    <label>Nombre <input id="rsvName" placeholder="Nombre y apellido" value="${esc(myName)}"></label>
+    <label>Teléfono <input id="rsvPhone" placeholder="10 dígitos" value="${esc(myPhone)}"></label>
     <label>Notas <input id="rsvNotes" placeholder="Opcional"></label>
     <div class="notice">${data.shop.deposit_percent > 0 ? `Anticipo del ${data.shop.deposit_percent}%. Cancelación gratis hasta ${data.shop.cancellation_hours} h antes.` : `Sin anticipo. Cancelación gratis hasta ${data.shop.cancellation_hours} h antes.`}</div>
     <button type="button" class="btn-primary big" id="rsvBook">Confirmar reserva</button><p id="rsvMsg"></p>
@@ -581,9 +590,10 @@ async function loadRsvAvail(){
 async function bookFromPanel(){
   const msg = $('rsvMsg');
   if(!rsv.selDate || !rsv.selSlot){ msg.textContent = 'Elige fecha y hora.'; return; }
-  const name = $('rsvName').value.trim();
+  const name = $('rsvName').value.trim() || (user && user.role === 'cliente' ? (user.displayName || '') : '');
   if(!name){ msg.textContent = 'Pon el nombre del cliente.'; return; }
-  const j = await api(`/api/${slug}/bookings`, { method: 'POST', body: JSON.stringify({ serviceId: rsv.service, barberId: rsv.barber, clientName: name, clientPhone: $('rsvPhone').value.trim(), date: rsv.selDate, startTime: rsv.selSlot, notes: $('rsvNotes').value.trim() }) });
+  const phone = $('rsvPhone').value.trim() || (user && user.role === 'cliente' ? (user.phone || '') : '');
+  const j = await api(`/api/${slug}/bookings`, { method: 'POST', body: JSON.stringify({ serviceId: rsv.service, barberId: rsv.barber, clientName: name, clientPhone: phone, date: rsv.selDate, startTime: rsv.selSlot, notes: $('rsvNotes').value.trim() }) });
   if(!j.ok){ msg.textContent = '❌ ' + (j.error || 'No se pudo reservar'); return; }
   $('rsvForm').style.display = 'none';
   $('rsvConfirm').classList.remove('hidden');

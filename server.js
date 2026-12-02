@@ -335,8 +335,8 @@ app.post('/api/:slug/login', ah(async (req, res) => {
     return res.status(401).json({ ok: false, error: 'Usuario o contraseña incorrectos' });
   }
   await db.run('UPDATE users SET failed_attempts=0, locked_until=NULL WHERE id=?', u.id);
-  const token = jwt.sign({ id: u.id, shopId: shop.id, slug: shop.slug, username: u.username, role: u.role, barberId: u.barber_id, displayName: u.display_name }, JWT_SECRET, { expiresIn: '30d' });
-  res.json({ ok: true, token, user: { id: u.id, username: u.username, displayName: u.display_name, role: u.role, barberId: u.barber_id } });
+  const token = jwt.sign({ id: u.id, shopId: shop.id, slug: shop.slug, username: u.username, role: u.role, barberId: u.barber_id, displayName: u.display_name, phone: u.phone || '' }, JWT_SECRET, { expiresIn: '30d' });
+  res.json({ ok: true, token, user: { id: u.id, username: u.username, displayName: u.display_name, role: u.role, barberId: u.barber_id, phone: u.phone || '' } });
 }));
 
 // ----- Registro de Cliente final -----
@@ -349,8 +349,8 @@ app.post('/api/:slug/register', ah(async (req, res) => {
   if (exists) return res.status(400).json({ ok: false, error: 'Ese usuario ya existe' });
   const r = await db.run('INSERT INTO users (shop_id,username,display_name,phone,role,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',
     shop.id, username, displayName || username, phone || '', 'cliente', bcrypt.hashSync(password, 10), nowIso());
-  const token = jwt.sign({ id: Number(r.id), shopId: shop.id, slug: shop.slug, username, role: 'cliente', barberId: null, displayName: displayName || username }, JWT_SECRET, { expiresIn: '30d' });
-  res.json({ ok: true, token, user: { username, displayName: displayName || username, role: 'cliente' } });
+  const token = jwt.sign({ id: Number(r.id), shopId: shop.id, slug: shop.slug, username, role: 'cliente', barberId: null, displayName: displayName || username, phone: phone || '' }, JWT_SECRET, { expiresIn: '30d' });
+  res.json({ ok: true, token, user: { id: Number(r.id), username, displayName: displayName || username, role: 'cliente', phone: phone || '' } });
 }));
 
 // ----- Página pública: datos de la barbería + disponibilidad -----
@@ -393,11 +393,21 @@ app.get('/api/:slug/shop', auth, ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
   if (!shop || req.user.shopId !== shop.id) return res.status(403).json({ ok: false, error: 'Sin permiso' });
   const all = (sql, ...p) => db.all(sql, shop.id, ...p);
+  // Datos del usuario actual desde la base (la sesión guardada puede ser
+  // anterior al campo phone): así Reservar puede prellenar nombre/teléfono.
+  const meRow = await db.get('SELECT id,username,display_name,phone,role,barber_id FROM users WHERE id=? AND shop_id=?', req.user.id, shop.id);
+  const me = meRow ? { id: meRow.id, username: meRow.username, displayName: meRow.display_name, phone: meRow.phone || '', role: meRow.role, barberId: meRow.barber_id } : null;
+  const isMine = (b) => {
+    if (b.user_id === req.user.id) return true;
+    // Reserva anterior sin user_id (p. ej. hecha desde la página pública):
+    // solo es suya si coinciden nombre Y teléfono guardado.
+    return !b.user_id && me && b.client_name === me.displayName && me.phone && b.client_phone === me.phone;
+  };
   let bookings = await all('SELECT * FROM bookings WHERE shop_id=? ORDER BY date, start_time');
   if (req.user.role === 'barbero') bookings = bookings.filter((b) => b.barber_id === req.user.barberId);
-  if (req.user.role === 'cliente') bookings = bookings.filter((b) => b.user_id === req.user.id);
+  if (req.user.role === 'cliente') bookings = bookings.filter(isMine);
   res.json({
-    ok: true, shop: shopPublic(shop),
+    ok: true, shop: shopPublic(shop), me,
     services: await all('SELECT * FROM services WHERE shop_id=?'),
     barbers: await all('SELECT * FROM barbers WHERE shop_id=?'),
     bookings, blocks: await all('SELECT * FROM schedule_blocks WHERE shop_id=?'),
@@ -437,7 +447,12 @@ app.delete('/api/:slug/blocks/:id', auth, requireRole('dueno'), ah(async (req, r
 // Reservas del panel (dueño/barbero/cliente según rol)
 app.post('/api/:slug/bookings', auth, ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
-  const { serviceId, barberId, clientName, clientPhone, date, startTime, notes } = req.body || {};
+  let { serviceId, barberId, clientName, clientPhone, date, startTime, notes } = req.body || {};
+  // Cliente final: si el formulario viene vacío, usa sus datos guardados.
+  if (req.user.role === 'cliente') {
+    if (!clientName) clientName = req.user.displayName || '';
+    if (!clientPhone) clientPhone = req.user.phone || '';
+  }
   const err = validateBookingDate(shop, date, startTime);
   if (err) return res.status(400).json({ ok: false, error: err });
   const svc = await db.get('SELECT * FROM services WHERE id=? AND shop_id=?', serviceId, shop.id);
@@ -445,7 +460,7 @@ app.post('/api/:slug/bookings', auth, ah(async (req, res) => {
   const free = await slotFree(shop, date, barberId, toMin(startTime), toMin(startTime) + svc.duration_minutes);
   if (!free.ok) return res.status(409).json({ ok: false, error: free.reason });
   const r = await db.run(`INSERT INTO bookings (shop_id,service_id,barber_id,client_name,client_phone,user_id,date,start_time,duration_minutes,price_cents,status,notes,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,'pendiente',?,?)`, shop.id, serviceId, barberId, clientName, clientPhone || '', req.user.role === 'cliente' ? req.user.id : null, date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
+    VALUES (?,?,?,?,?,?,?,?,?,?,'pendiente',?,?)`, shop.id, serviceId, barberId, clientName, clientPhone || '', req.user.role === 'cliente' ? req.user.id : null, date, startTime, svc.duration_minutes, svc.price_cents, notes || '', nowIso());
   res.json({ ok: true, id: Number(r.id) });
 }));
 app.patch('/api/:slug/bookings/:id', auth, ah(async (req, res) => {
@@ -453,7 +468,11 @@ app.patch('/api/:slug/bookings/:id', auth, ah(async (req, res) => {
   const b = await db.get('SELECT * FROM bookings WHERE id=? AND shop_id=?', req.params.id, shop.id);
   if (!b) return res.status(404).json({ ok: false, error: 'Reserva no encontrada' });
   if (req.user.role === 'barbero' && b.barber_id !== req.user.barberId) return res.status(403).json({ ok: false, error: 'No es tu agenda' });
-  if (req.user.role === 'cliente' && b.user_id !== req.user.id) return res.status(403).json({ ok: false, error: 'No es tu reserva' });
+  if (req.user.role === 'cliente') {
+    const meRow = await db.get('SELECT display_name,phone FROM users WHERE id=? AND shop_id=?', req.user.id, shop.id);
+    const mine = b.user_id === req.user.id || (!b.user_id && meRow && b.client_name === meRow.display_name && meRow.phone && b.client_phone === meRow.phone);
+    if (!mine) return res.status(403).json({ ok: false, error: 'No es tu reserva' });
+  }
   const { status } = req.body || {};
   if (!['pendiente', 'confirmada', 'atendida', 'cancelada', 'no_llego'].includes(status)) return res.status(400).json({ ok: false, error: 'Estado inválido' });
   await db.run('UPDATE bookings SET status=? WHERE id=?', status, b.id);
