@@ -37,7 +37,10 @@ a{color:var(--accent-strong)}
 .userbar{display:flex;justify-content:space-between;align-items:center;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:10px 16px}
 .userbar button{background:none;border:0;color:var(--accent-strong);text-decoration:underline;font-family:inherit;font-size:16px;padding:0}
 .tabs2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
-.tabs2 button{border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:var(--radius);padding:10px;font-size:16px;font-weight:600}
+.tabs2 button{border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:var(--radius);padding:10px;font-size:16px;font-weight:600;font-family:'Oswald',sans-serif;text-transform:uppercase;letter-spacing:.03em}
+.passwrap{position:relative;display:block}
+.passwrap input{padding-right:42px}
+.passwrap button{position:absolute;right:6px;top:50%;transform:translateY(-50%);background:none;border:0;font-size:18px;cursor:pointer;color:var(--dim)}
 .tabs2 button.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(min-width:560px){.stats{grid-template-columns:1fr 1fr 1fr}}
@@ -134,24 +137,24 @@ td,th{border-bottom:1px solid var(--border);padding:8px 4px;text-align:left;font
         <button id="tabEntrar" class="on" type="button">Entrar</button>
         <button id="tabRegistro" type="button">Soy cliente final, registrarme</button>
       </div>
-      <p class="dim" id="authHint">Entra con tu usuario y contraseña para ver tu agenda.</p>
-      <label>Barbería (slug) <input id="slug" value="axel-prueba"></label>
-      <label>Usuario <input id="user" placeholder="Tu usuario" autocomplete="username"></label>
-      <label>Contraseña <input id="pass" type="password" autocomplete="current-password"></label>
+      <p class="dim" id="authHint">El barbero cliente (dueño), los barberos del equipo y los clientes finales entran con su usuario y contraseña. Cada quien ve solo lo que le toca según su nivel de acceso.</p>
+      <input type="hidden" id="slug" value="axel-prueba">
+      <label>Usuario <input id="user" placeholder="Ej. axel" autocomplete="username"></label>
       <div id="regExtra" class="hidden">
-        <label>Tu nombre <input id="displayName" placeholder="Nombre y apellido"></label>
-        <label>WhatsApp <input id="regPhone" placeholder="10 dígitos"></label>
+        <label>Nombre completo <input id="displayName" placeholder="Ej. Axel Ramírez"></label>
+        <label>Teléfono (opcional) <input id="regPhone" placeholder="Ej. 55 1234 5678"></label>
       </div>
+      <label>Contraseña <span class="passwrap"><input id="pass" type="password" placeholder="Tu contraseña" autocomplete="current-password"><button type="button" id="passEye" aria-label="Ver contraseña">👁</button></span></label>
       <button class="btn-primary big" id="loginBtn">Entrar</button>
       <p id="loginMsg"></p>
-      <p class="small">Tu contraseña se guarda cifrada. La cuenta se bloquea 15 minutos tras 5 intentos fallidos.</p>
+      <p class="small">Las contraseñas se guardan cifradas, nunca en texto visible. Tras 5 intentos fallidos la cuenta se bloquea 15 minutos contra ataques. Si eres barbero del equipo, tu cuenta te la crea el dueño.</p>
       <p id="ownerSetupHint"><small>¿Eres el dueño y es tu primera vez? <a href="/setup.html">Crea aquí tu cuenta de dueño</a>.</small></p>
     </div>
     <div class="card">
       <h3 class="step">Niveles de acceso</h3>
-      <p><b>Dueño</b> — ve todo y lo configura: agenda, servicios, barberos, reportes y usuarios.</p>
-      <p><b>Barbero</b> — ve solo su agenda y registra sus pagos.</p>
-      <p><b>Cliente final</b> — reserva y ve solo sus citas en Mis citas.</p>
+      <p><b>Dueño:</b> Es el barbero cliente: el barbero que compra la app y es dueño de su barbería. Ve todo: agenda completa, servicios, precios, barberos, horarios, usuarios y el Plan 30. Es el único que crea cuentas del equipo y cambia precios.</p>
+      <p><b>Barbero:</b> Entra con su cuenta y ve solo su propia agenda: confirma y marca atendidas sus citas. No ve la agenda de otros ni puede cambiar precios.</p>
+      <p><b>Cliente final:</b> Es el cliente final de la barbería: la persona que se corta el pelo, no quien compra la app. Se registra con nombre, teléfono y contraseña. Reserva y ve solo sus propias citas; puede cancelar las suyas.</p>
     </div>
   </div>
 
@@ -163,6 +166,7 @@ td,th{border-bottom:1px solid var(--border);padding:8px 4px;text-align:left;font
     <div id="view-servicios" class="hidden"></div>
     <div id="view-reportes" class="hidden"></div>
     <div id="view-gestionar" class="hidden"></div>
+    <div id="view-usuarios" class="hidden"></div>
     <div id="view-cuenta" class="hidden"></div>
     <div id="view-miscitas" class="hidden"></div>
   </div>
@@ -173,6 +177,8 @@ td,th{border-bottom:1px solid var(--border);padding:8px 4px;text-align:left;font
 let token = null, slug = 'axel-prueba', user = null, data = null;
 let view = 'hoy', authMode = 'login';
 let weekOffset = 0, selDay = null, confirmId = null, payingId = null, editingSvc = null, editingBarber = null, confirmDel = null;
+let proxFrom = '', proxTo = '', proxCount = 15;
+let usrForm = null, usrF = { username: '', displayName: '', phone: '', role: 'barbero', barberId: '', password: '', active: true };
 let rsv = { service: null, barber: null, view: new Date(), selDate: null, selSlot: null, avail: null };
 const $ = id => document.getElementById(id);
 const isTouch = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
@@ -240,7 +246,7 @@ function tabsForRole(){
   if(!user) return [];
   if(user.role === 'cliente') return [['reservar', 'Reservar'], ['servicios', 'Servicios'], ['miscitas', 'Mis citas'], ['cuenta', 'Cuenta']];
   if(user.role === 'barbero') return [['hoy', 'Hoy'], ['reservar', 'Reservar'], ['servicios', 'Servicios'], ['cuenta', 'Cuenta']];
-  return [['hoy', 'Hoy'], ['reservar', 'Reservar'], ['servicios', 'Servicios'], ['reportes', 'Reportes'], ['gestionar', 'Gestionar'], ['cuenta', 'Cuenta']];
+  return [['hoy', 'Hoy'], ['reservar', 'Reservar'], ['servicios', 'Servicios'], ['reportes', 'Reportes'], ['gestionar', 'Gestionar'], ['usuarios', 'Usuarios'], ['cuenta', 'Cuenta']];
 }
 function renderNav(){
   const tabs = tabsForRole();
@@ -250,7 +256,7 @@ function renderNav(){
   nav.querySelectorAll('button').forEach(b => b.onclick = () => { view = b.dataset.v; renderView(); });
 }
 function showView(){
-  ['hoy', 'reservar', 'servicios', 'reportes', 'gestionar', 'cuenta', 'miscitas'].forEach(v => {
+  ['hoy', 'reservar', 'servicios', 'reportes', 'gestionar', 'usuarios', 'cuenta', 'miscitas'].forEach(v => {
     const el = $('view-' + v); if(el) el.classList.toggle('hidden', view !== v);
   });
   renderNav();
@@ -262,6 +268,7 @@ function renderView(){
   if(view === 'servicios') renderServicios();
   if(view === 'reportes') renderReportes();
   if(view === 'gestionar') renderGestionar();
+  if(view === 'usuarios') renderUsuarios();
   if(view === 'cuenta') renderCuenta();
   if(view === 'miscitas') renderMisCitas();
 }
@@ -377,9 +384,31 @@ function renderHoy(){
   h += renderReminders();
   h += renderWaitlist();
   h += renderAgenda();
-  const future = data.bookings.filter(b => b.date > t && b.status !== 'cancelada').sort((a, b) => (a.date + a.start_time).localeCompare(b.date + b.start_time)).slice(0, 8);
+  let futureAll = data.bookings.filter(b => b.date > t && b.status !== 'cancelada');
+  const totalFuture = futureAll.length;
+  if(proxFrom) futureAll = futureAll.filter(b => b.date >= proxFrom);
+  if(proxTo) futureAll = futureAll.filter(b => b.date <= proxTo);
+  futureAll.sort((a, b) => (a.date + a.start_time).localeCompare(b.date + b.start_time));
+  const future = proxCount === 0 ? futureAll : futureAll.slice(0, proxCount);
+  h += `<h2 class="sec" style="margin-top:24px">Próximos días</h2>
+  <div class="card"><p style="margin:0 0 8px"><b>📅 Calendario y rango:</b> elige las fechas que quieres ver.</p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+      <label>Desde<br><input type="date" id="proxFrom" value="${proxFrom}" onchange="proxFrom=this.value;renderView()"></label>
+      <label>Hasta<br><input type="date" id="proxTo" value="${proxTo}" onchange="proxTo=this.value;renderView()"></label>
+      <label>¿Cuántas citas ver?<br><select id="proxCount" onchange="proxCount=parseInt(this.value,10);renderView()">
+        <option value="8"${proxCount===8?' selected':''}>8</option>
+        <option value="15"${proxCount===15?' selected':''}>15</option>
+        <option value="30"${proxCount===30?' selected':''}>30</option>
+        <option value="0"${proxCount===0?' selected':''}>Todas</option>
+      </select></label>
+      <button type="button" class="btn-ghost" onclick="proxFrom='';proxTo='';proxCount=15;renderView()">Limpiar</button>
+    </div>
+    <p class="dim" style="margin:8px 0 0">Mostrando ${future.length} de ${futureAll.length} citas en el rango${totalFuture !== futureAll.length ? ` (${totalFuture} futuras en total)` : ''}. Para ver todas las citas de un solo día, usa el calendario de la Agenda de arriba.</p>
+  </div>`;
   if(future.length){
-    h += `<h2 class="sec" style="margin-top:24px">Próximos días</h2>` + future.map(b => bookingCard(b, { showDate: true })).join('');
+    h += future.map(b => bookingCard(b, { showDate: true })).join('');
+  } else {
+    h += '<p class="dim">Sin citas en ese rango.</p>';
   }
   el.innerHTML = h;
 }
@@ -470,7 +499,7 @@ function renderAgenda(){
       <div class="num">${d.getDate()}</div><div class="cnt">${n} cita${n === 1 ? '' : 's'}</div></button>`;
   });
   h += `</div>
-  <p><label>Ver la agenda de otra fecha <input type="date" id="agendaDate" value="${selDay}"></label></p>
+  <p><label>📅 Calendario: elige una fecha para ver sus citas <input type="date" id="agendaDate" value="${selDay}"></label></p>
   <h3 class="step">${selDay === todayStr() ? 'Hoy' : fmtLong(selDay)} · ${data.bookings.filter(b => b.date === selDay && b.status !== 'cancelada').length} cita(s)</h3>`;
   const dayB = data.bookings.filter(b => b.date === selDay && b.status !== 'cancelada').sort((a, b) => toMin(a.start_time) - toMin(b.start_time));
   if(!dayB.length) h += '<p class="dim">Sin citas ese día.</p>';
@@ -634,23 +663,59 @@ function renderServicios(){
   }
   el.innerHTML = h;
 }
+let repTab = 'general', repData = null, repFromVal = '', repToVal = '';
 // ---------- REPORTES ----------
 function renderReportes(){
   const el = $('view-reportes');
-  const from = new Date(); from.setDate(1);
-  const to = new Date(); to.setMonth(to.getMonth() + 1); to.setDate(0);
+  if(!repFromVal){ const from = new Date(); from.setDate(1); repFromVal = fmt(from); const to = new Date(); to.setMonth(to.getMonth() + 1); to.setDate(0); repToVal = fmt(to); }
+  const tabs = [['general', 'General'], ['fecha', 'Por fecha'], ['barbero', 'Por barbero'], ['servicio', 'Por servicio'], ['ingresos', 'Ingresos'], ['estados', 'Canceladas y atendidas']];
   el.innerHTML = `<h2 class="sec">Reportes</h2>
-  <div class="card"><label>Desde <input type="date" id="repFrom" value="${fmt(from)}"></label>
-  <label>Hasta <input type="date" id="repTo" value="${fmt(to)}"></label>
-  <button type="button" class="btn-primary" id="repGo">Ver reporte</button><div id="repOut" style="margin-top:12px"></div></div>`;
-  $('repGo').onclick = async () => {
-    const j = await api(`/api/${slug}/reports?from=${$('repFrom').value}&to=${$('repTo').value}`);
+  <div class="card"><label>📅 Desde <input type="date" id="repFrom" value="${repFromVal}"></label>
+  <label>Hasta <input type="date" id="repTo" value="${repToVal}"></label>
+  <button type="button" class="btn-primary" id="repGo">Ver reporte</button>
+  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:12px">${tabs.map(([k, l]) => `<button type="button" class="btn-ghost" style="${repTab === k ? 'border-color:var(--accent-strong);font-weight:700' : ''}" onclick="repTab='${k}';renderReportes()">${l}</button>`).join('')}</div>
+  <div id="repOut" style="margin-top:12px"></div></div>`;
+  const load = async () => {
+    repFromVal = $('repFrom').value; repToVal = $('repTo').value;
+    const j = await api(`/api/${slug}/reports?from=${repFromVal}&to=${repToVal}`);
     if(!j.ok){ $('repOut').textContent = '❌ ' + (j.error || 'No se pudo cargar'); return; }
-    $('repOut').innerHTML = `<p><b>Reservas:</b> ${j.totalBookings} · <b>Atendidas:</b> ${j.attended} · <b>No llegó:</b> ${j.noShow} · <b>Canceladas:</b> ${j.cancelled}</p>
-    <p><b>Ingresos:</b> ${money(j.incomeCents)}</p>
-    <p><b>Por barbero:</b> ${Object.entries(j.byBarber || {}).map(([id, n]) => esc(barberName(+id)) + ': ' + n).join(' · ') || '—'}</p>`;
+    repData = j; renderRepOut();
   };
-  $('repGo').onclick();
+  $('repGo').onclick = load;
+  if(repData) renderRepOut(); else load();
+}
+function renderRepOut(){
+  const j = repData, el = $('repOut'); if(!j || !el) return;
+  const row = (cells) => `<div class="rowline" style="padding:8px 0;display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between">${cells.map(c => `<span>${c}</span>`).join('')}</div>`;
+  if(repTab === 'general'){
+    el.innerHTML = `<div class="stats">
+      <div class="stat"><div class="num">${j.totalBookings}</div><div class="lbl">Reservas</div></div>
+      <div class="stat"><div class="num">${j.attended}</div><div class="lbl">Atendidas</div></div>
+      <div class="stat"><div class="num">${j.cancelled}</div><div class="lbl">Canceladas</div></div>
+      <div class="stat"><div class="num">${j.noShow}</div><div class="lbl">No llegó</div></div>
+      <div class="stat"><div class="num">${j.pending}</div><div class="lbl">Pendientes</div></div>
+      <div class="stat"><div class="num">${money(j.incomeCents)}</div><div class="lbl">Ingresos por citas</div><div class="sub">${j.paymentsCount} pagos</div></div>
+      <div class="stat"><div class="num">${money(j.tipsCents)}</div><div class="lbl">Propinas</div></div>
+      <div class="stat"><div class="num">${money(j.refundsCents)}</div><div class="lbl">Reembolsos</div></div>
+      <div class="stat"><div class="num">${money(j.avgTicketCents)}</div><div class="lbl">Ticket promedio</div><div class="sub">por cita atendida</div></div>
+      <div class="stat"><div class="num">${money(j.productSalesCents)}</div><div class="lbl">Venta de productos</div></div>
+      <div class="stat"><div class="num">${money(j.totalWithProductsCents)}</div><div class="lbl">Total general</div><div class="sub">citas + productos</div></div>
+    </div><p class="dim">Del ${j.from} al ${j.to} · Los ingresos son los pagos registrados en esas fechas.</p>`;
+  } else if(repTab === 'fecha'){
+    el.innerHTML = `<h3 class="step">Por fecha / calendario</h3>` + (j.byDay.length ? j.byDay.map(d => row([`<b>${d.date}</b>`, `${d.bookings} cita(s)`, `Atendidas: ${d.attended}`, `Canceladas: ${d.cancelled}`, `No llegó: ${d.noShow}`, `<b>${money(d.incomeCents)}</b>`])).join('') : '<p class="dim">Sin citas ni pagos en ese rango.</p>');
+  } else if(repTab === 'barbero'){
+    el.innerHTML = `<h3 class="step">Por barbero</h3>` + (j.byBarberDetail.length ? j.byBarberDetail.map(b => row([`<b>${esc(b.name)}</b>`, `${b.bookings} cita(s)`, `Atendidas: ${b.attended}`, `Canceladas: ${b.cancelled}`, `No llegó: ${b.noShow}`, `<b>${money(b.incomeCents)}</b>`, j.incomeCents ? Math.round(b.incomeCents / j.incomeCents * 100) + '% del ingreso' : ''])).join('') : '<p class="dim">Sin barberos.</p>');
+  } else if(repTab === 'servicio'){
+    el.innerHTML = `<h3 class="step">Por servicio</h3>` + (j.byServiceDetail.length ? j.byServiceDetail.map(s => row([`<b>${esc(s.name)}</b>`, `${s.bookings} cita(s)`, `Atendidas: ${s.attended}`, `Canceladas: ${s.cancelled}`, `<b>${money(s.incomeCents)}</b>`])).join('') : '<p class="dim">Sin servicios.</p>');
+  } else if(repTab === 'ingresos'){
+    el.innerHTML = `<h3 class="step">Ingresos por método de pago</h3>` + (j.byMethod.length ? j.byMethod.map(m => row([`<b>${esc(m.method)}</b>`, `${m.count} pago(s)`, `Cobrado: ${money(m.amountCents)}`, `Propinas: ${money(m.tipsCents)}`, `<b>${money(m.amountCents + m.tipsCents)}</b>`])).join('') : '<p class="dim">Sin pagos en ese rango.</p>')
+    + `<h3 class="step" style="margin-top:16px">Ingresos por concepto</h3>` + (j.byKind.length ? j.byKind.map(k => row([`<b>${esc(k.kind)}</b>`, `${k.count} pago(s)`, `<b>${money(k.amountCents)}</b>`])).join('') : '<p class="dim">Sin pagos en ese rango.</p>')
+    + `<h3 class="step" style="margin-top:16px">Venta de productos</h3>` + (j.byProduct.length ? j.byProduct.map(p => row([`<b>${esc(p.name)}</b>`, `${p.qty} vendido(s)`, `<b>${money(p.totalCents)}</b>`])).join('') : '<p class="dim">Sin venta de productos en ese rango.</p>')
+    + `<p style="margin-top:12px"><b>Total general:</b> ${money(j.totalWithProductsCents)} (citas ${money(j.incomeCents)} + productos ${money(j.productSalesCents)}) · Propinas ${money(j.tipsCents)} · Reembolsos ${money(j.refundsCents)}</p>`;
+  } else {
+    el.innerHTML = `<h3 class="step">Canceladas (${j.cancelledList.length})</h3>` + (j.cancelledList.length ? j.cancelledList.map(b => row([`<b>${b.date} ${b.startTime}</b>`, esc(b.clientName), `${esc(b.service)} · ${esc(b.barber)}`, money(b.priceCents)])).join('') : '<p class="dim">Ninguna cancelada en ese rango.</p>')
+    + `<h3 class="step" style="margin-top:16px">Atendidas (${j.attendedList.length})</h3>` + (j.attendedList.length ? j.attendedList.map(b => row([`<b>${b.date} ${b.startTime}</b>`, esc(b.clientName), `${esc(b.service)} · ${esc(b.barber)}`, money(b.priceCents)])).join('') : '<p class="dim">Ninguna atendida en ese rango.</p>');
+  }
 }
 // ---------- GESTIONAR ----------
 function renderGestionar(){
@@ -712,16 +777,8 @@ function renderGestionar(){
       ${editingBarber === b.id ? `<div style="margin-bottom:12px"><label>Nombre <input id="brbEditName" value="${esc(b.name)}"></label><label>Especialidad <input id="brbEditSpec" value="${esc(b.specialty || '')}"></label><button type="button" class="btn-primary" onclick="saveBarber(${b.id})">Guardar cambios</button></div>` : ''}`).join('')}
     <p class="small">Borrar no borra las citas ya registradas.</p></div>
   <h3 class="step">Usuarios</h3>
-  <div class="card">
-    ${(data.users || []).map(u => `<div class="rowline" style="padding:12px 0"><div><b>${esc(u.display_name)}</b> · ${esc(u.username)} · ${u.role}${u.active === 0 ? ' · <span class="pill">Inactivo</span>' : ''}</div>
-      <div>${u.active === 0 ? '' : (confirmDel === 'usr' + u.id ? `<button type="button" class="btn-danger" onclick="delUser(${u.id})">Sí, borrar</button><button type="button" class="btn-ghost" onclick="confirmDel=null;renderView()">No</button>` : `<button type="button" class="btn-danger" onclick="confirmDel='usr${u.id}';renderView()">Borrar</button>`)}</div></div>`).join('') || '<p class="dim">Sin usuarios.</p>'}
-    <p class="small">Borrar desactiva la cuenta (ya no puede entrar) y no borra sus citas.</p>
-    <div style="margin-top:12px"><label>Usuario nuevo <input id="usrName"></label><label>Nombre <input id="usrDisplay"></label>
-    <label>Contraseña <input id="usrPass" type="password"></label>
-    <label>Rol <select id="usrRole"><option value="barbero">Barbero</option><option value="cliente">Cliente final</option><option value="dueno">Dueño</option></select></label>
-    <label>Barbero (si el rol es barbero) <select id="usrBarber"><option value="">—</option>${data.barbers.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('')}</select></label>
-    <button type="button" class="btn-primary" id="usrAdd">Crear usuario</button><p id="usrMsg"></p></div>
-  </div>`;
+  <div class="card"><p>Las cuentas del equipo y de los clientes están en la pestaña <b>Usuarios</b> de abajo, igual que en la app de Muse.</p>
+  <button type="button" class="btn-primary" onclick="view='usuarios';renderView()">Ir a Usuarios</button></div>`;
   el.innerHTML = h;
   $('bizSave').onclick = async () => {
     const j = await api(`/api/${slug}/settings`, { method: 'PATCH', body: JSON.stringify({ bookingWindowDays: +$('bizWindow').value, minLeadHours: +$('bizLead').value, openTime: $('bizOpen').value, closeTime: $('bizClose').value, depositPercent: +$('bizDep').value }) });
@@ -747,11 +804,6 @@ function renderGestionar(){
     $('brbMsg').textContent = j.ok ? '✅ Barbero agregado' : '❌ ' + (j.error || 'No se pudo agregar');
     if(j.ok) load();
   };
-  $('usrAdd').onclick = async () => {
-    const j = await api(`/api/${slug}/users`, { method: 'POST', body: JSON.stringify({ username: $('usrName').value.trim(), displayName: $('usrDisplay').value.trim(), password: $('usrPass').value, role: $('usrRole').value, barberId: $('usrBarber').value ? +$('usrBarber').value : null }) });
-    $('usrMsg').textContent = j.ok ? '✅ Usuario creado' : '❌ ' + (j.error || 'No se pudo crear');
-    if(j.ok) load();
-  };
 }
 window.editSvc = id => { editingSvc = id; renderView(); };
 window.saveSvc = async id => {
@@ -769,6 +821,87 @@ window.saveBarber = async id => {
 window.delBarber = async id => { const j = await api(`/api/${slug}/barbers/${id}`, { method: 'DELETE' }); confirmDel = null; if(j.ok) load(); else alert(j.error || 'No se pudo borrar'); };
 window.delUser = async id => { const j = await api(`/api/${slug}/users/${id}`, { method: 'DELETE' }); confirmDel = null; if(j.ok) load(); else alert(j.error || 'No se pudo borrar'); };
 window.delBlock = async id => { const j = await api(`/api/${slug}/blocks/${id}`, { method: 'DELETE' }); if(j.ok) load(); };
+// ---------- USUARIOS Y ACCESO (dueño, igual que en la app de Muse) ----------
+const ROLE_LABEL = { dueno: 'Dueño', barbero: 'Barbero', cliente: 'Cliente final' };
+const ROLE_EXPLAIN = {
+  dueno: 'Es el barbero cliente: el barbero que compra la app y es dueño de su barbería. Ve todo: agenda completa, servicios, precios, barberos, horarios, usuarios y el Plan 30. Es el único que crea cuentas del equipo y cambia precios.',
+  barbero: 'Entra con su cuenta y ve solo su propia agenda: confirma y marca atendidas sus citas. No ve la agenda de otros ni puede cambiar precios.',
+  cliente: 'Es el cliente final de la barbería: la persona que se corta el pelo, no quien compra la app. Se registra con nombre, teléfono y contraseña. Reserva y ve solo sus propias citas; puede cancelar las suyas.'
+};
+function usrOpenForm(which){
+  usrForm = which;
+  if(which === 'new') usrF = { username: '', displayName: '', phone: '', role: 'barbero', barberId: '', password: '', active: true };
+  else { const u = (data.users || []).find(x => x.id === which); if(!u) return; usrF = { username: u.username, displayName: u.display_name || '', phone: u.phone || '', role: u.role, barberId: u.barber_id || '', password: '', active: u.active !== 0 }; }
+  renderView();
+}
+function usrDraft(){
+  const g = id => { const el = $(id); return el ? el.value : ''; };
+  if($('usrFUsername')) usrF.username = g('usrFUsername');
+  if($('usrFName')) usrF.displayName = g('usrFName');
+  if($('usrFPhone')) usrF.phone = g('usrFPhone');
+  if($('usrFPass')) usrF.password = g('usrFPass');
+  if($('usrFActive')) usrF.active = $('usrFActive').checked;
+}
+function renderUsuarios(){
+  if(user.role !== 'dueno'){ $('view-usuarios').innerHTML = '<p class="dim">Solo el dueño puede ver los usuarios.</p>'; return; }
+  const el = $('view-usuarios');
+  const list = data.users || [];
+  let h = `<h2 class="sec">Usuarios y acceso</h2>
+  <p class="dim">Tú creas las cuentas de tu equipo y decides el nivel de acceso de cada quien. Los clientes finales también se pueden registrar solos.</p>`;
+  if(usrForm === null) h += `<button type="button" class="btn-primary" onclick="usrOpenForm('new')">+ Crear cuenta</button>`;
+  if(usrForm !== null){
+    const editing = usrForm !== 'new';
+    const u = editing ? list.find(x => x.id === usrForm) : null;
+    h += `<div class="card">
+      ${editing ? `<p class="dim">Usuario: <b>${esc(u ? u.username : '')}</b> (el usuario no se puede cambiar)</p>` : `<label>Usuario (para entrar) <input id="usrFUsername" placeholder="Ej. carlos" value="${esc(usrF.username)}" oninput="usrF.username=this.value"></label>`}
+      <label>Nombre <input id="usrFName" placeholder="Ej. Carlos Mendoza" value="${esc(usrF.displayName)}" oninput="usrF.displayName=this.value"></label>
+      <label>Teléfono (opcional) <input id="usrFPhone" placeholder="Ej. 55 1234 5678" value="${esc(usrF.phone)}" oninput="usrF.phone=this.value"></label>
+      <label>Nivel de acceso <select id="usrFRole" onchange="usrDraft();usrF.role=this.value;usrF.barberId='';renderView()">
+        <option value="dueno"${usrF.role === 'dueno' ? ' selected' : ''}>Dueño — acceso total</option>
+        <option value="barbero"${usrF.role === 'barbero' ? ' selected' : ''}>Barbero — solo su agenda</option>
+        <option value="cliente"${usrF.role === 'cliente' ? ' selected' : ''}>Cliente final — solo sus reservas</option>
+      </select></label>
+      <p class="small">${esc(ROLE_EXPLAIN[usrF.role] || '')}</p>
+      ${usrF.role === 'barbero' ? `<label>¿Qué barbero del equipo es? <select id="usrFBarber" onchange="usrF.barberId=this.value">
+        <option value="">Elige un barbero…</option>${data.barbers.map(b => `<option value="${b.id}"${String(b.id) === String(usrF.barberId) ? ' selected' : ''}>${esc(b.name)}${b.specialty ? ' · ' + esc(b.specialty) : ''}</option>`).join('')}</select></label>
+      ${data.barbers.length === 0 ? '<p class="small">Primero agrega al barbero en Gestionar → Barberos.</p>' : ''}` : ''}
+      <label>${editing ? 'Nueva contraseña (vacío = no cambiar)' : 'Contraseña'} <span class="passwrap"><input id="usrFPass" type="password" placeholder="Mínimo 6 caracteres" value="${esc(usrF.password)}" oninput="usrF.password=this.value"><button type="button" onclick="const p=$('usrFPass');p.type=p.type==='password'?'text':'password'">👁</button></span></label>
+      ${editing ? `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="usrFActive" style="width:auto" ${usrF.active ? 'checked' : ''} onchange="usrF.active=this.checked"> Cuenta activa (si la desactivas, no puede entrar)</label>` : ''}
+      <p id="usrFMsg"></p>
+      <div style="display:flex;gap:8px"><button type="button" class="btn-primary" onclick="usrSubmit()">${editing ? 'Guardar cambios' : 'Crear cuenta'}</button>
+      <button type="button" class="btn-ghost" onclick="usrForm=null;renderView()">Cancelar</button></div>
+    </div>`;
+  }
+  h += list.map(u => `<div class="card"><div style="display:flex;justify-content:space-between;gap:8px;align-items:start"><div>
+    <b>${esc(u.display_name || u.username)}${u.id === user.id ? ' (tú)' : ''}</b>
+    <div class="dim" style="font-size:14px">@${esc(u.username)}${u.phone ? ' · ' + esc(u.phone) : ''}${u.role === 'barbero' && u.barber_id ? ' · agenda de ' + esc(barberName(u.barber_id)) : ''}</div></div>
+    <span class="pill">${ROLE_LABEL[u.role] || u.role}${u.active === 0 ? ' · inactiva' : ''}</span></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+      <button type="button" class="btn-ghost" onclick="usrOpenForm(${u.id})">Editar / nivel / contraseña</button>
+      ${u.id !== user.id ? (confirmDel === 'usr' + u.id ? `<button type="button" class="btn-danger" onclick="delUser(${u.id})">Sí, borrar cuenta</button><button type="button" class="btn-ghost" onclick="confirmDel=null;renderView()">No</button>` : `<button type="button" class="btn-danger" onclick="confirmDel='usr${u.id}';renderView()">Borrar</button>`) : ''}
+    </div></div>`).join('') || '<p class="dim">Sin usuarios.</p>';
+  h += `<div class="card"><h3 class="step">Qué puede hacer cada nivel</h3>
+    <p><b>Dueño:</b> ${esc(ROLE_EXPLAIN.dueno)}</p>
+    <p><b>Barbero:</b> ${esc(ROLE_EXPLAIN.barbero)}</p>
+    <p><b>Cliente final:</b> ${esc(ROLE_EXPLAIN.cliente)}</p>
+    <p class="small">Las contraseñas se guardan cifradas (nunca en texto visible) y cada acceso queda limitado en el servidor, no solo en la pantalla. Borrar desactiva la cuenta (ya no puede entrar) y no borra sus citas.</p></div>`;
+  el.innerHTML = h;
+}
+window.usrOpenForm = usrOpenForm;
+window.usrSubmit = async () => {
+  usrDraft();
+  if(usrForm === 'new' && usrF.username.trim().length < 3){ $('usrFMsg').textContent = '❌ El usuario debe tener al menos 3 caracteres.'; return; }
+  if(!usrF.displayName.trim()){ $('usrFMsg').textContent = '❌ Escribe el nombre.'; return; }
+  if(usrForm === 'new' && usrF.password.length < 6){ $('usrFMsg').textContent = '❌ La contraseña debe tener al menos 6 caracteres.'; return; }
+  if(usrForm !== 'new' && usrF.password && usrF.password.length < 6){ $('usrFMsg').textContent = '❌ La nueva contraseña debe tener al menos 6 caracteres.'; return; }
+  if(usrF.role === 'barbero' && !usrF.barberId){ $('usrFMsg').textContent = '❌ Elige a qué barbero del equipo corresponde esta cuenta.'; return; }
+  const body = { displayName: usrF.displayName.trim(), phone: usrF.phone.trim(), role: usrF.role, barberId: usrF.role === 'barbero' ? +usrF.barberId : null, active: usrF.active };
+  let j;
+  if(usrForm === 'new'){ body.username = usrF.username.trim(); body.password = usrF.password; j = await api(`/api/${slug}/users`, { method: 'POST', body: JSON.stringify(body) }); }
+  else { if(usrF.password) body.newPassword = usrF.password; j = await api(`/api/${slug}/users/${usrForm}`, { method: 'PATCH', body: JSON.stringify(body) }); }
+  if(!j.ok){ $('usrFMsg').textContent = '❌ ' + (j.error || 'No se pudo guardar'); return; }
+  usrForm = null; load();
+};
 // ---------- CUENTA / MIS CITAS ----------
 function renderCuenta(){
   $('view-cuenta').innerHTML = `<h2 class="sec">Cuenta</h2>
@@ -795,9 +928,12 @@ function setAuthMode(mode){
   // cliente final entra por su link directo (?registro=cliente) no se ve,
   // para que no se confunda y lo toque por error.
   $('ownerSetupHint').classList.toggle('hidden', mode !== 'login');
-  $('loginBtn').textContent = mode === 'login' ? 'Entrar' : 'Registrarme';
-  $('authHint').textContent = mode === 'login' ? 'Entra con tu usuario y contraseña para ver tu agenda.' : 'Crea tu cuenta de cliente final para reservar y ver tus citas.';
+  $('loginBtn').textContent = mode === 'login' ? 'Entrar' : 'Registrarme y entrar';
+  $('pass').placeholder = mode === 'login' ? 'Tu contraseña' : 'Mínimo 6 caracteres';
+  $('pass').autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+  $('authHint').textContent = mode === 'login' ? 'El barbero cliente (dueño), los barberos del equipo y los clientes finales entran con su usuario y contraseña. Cada quien ve solo lo que le toca según su nivel de acceso.' : 'Como cliente final te registras una vez y después reservas y ves tus citas con tu cuenta. El cliente final es quien se corta el pelo; quien compra la app es el barbero cliente.';
 }
+$('passEye').onclick = () => { const p = $('pass'); p.type = p.type === 'password' ? 'text' : 'password'; };
 $('tabEntrar').onclick = () => setAuthMode('login');
 $('tabRegistro').onclick = () => setAuthMode('register');
 function saveSession(){ localStorage.setItem('barberx_session', JSON.stringify({ token, slug, user })); }
@@ -824,6 +960,7 @@ document.addEventListener('change', e => { if(e.target && e.target.id === 'agend
 (function init(){
   try{
     const params = new URLSearchParams(location.search);
+    if(params.get('slug')){ slug = params.get('slug'); $('slug').value = slug; }
     if(params.get('registro') === 'cliente' || params.get('registro') === '1' || params.get('modo') === 'registro' || params.get('mode') === 'register'){
       setAuthMode('register');
     }

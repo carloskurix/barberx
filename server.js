@@ -716,22 +716,53 @@ app.delete('/api/:slug/barbers/:id', auth, requireRole('dueno'), ah(async (req, 
 }));
 app.post('/api/:slug/users', auth, requireRole('dueno'), ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
-  const { username, password, displayName, role, barberId } = req.body || {};
+  const { username, password, displayName, role, barberId, phone } = req.body || {};
   if (!['barbero', 'cliente', 'dueno'].includes(role)) return res.status(400).json({ ok: false, error: 'Rol inválido' });
   const user = (username || '').trim();
   if (!user) return res.status(400).json({ ok: false, error: 'Pon un nombre de usuario' });
   if (!password || password.length < 6) return res.status(400).json({ ok: false, error: 'La contraseña debe tener al menos 6 caracteres' });
   if (role === 'barbero' && !barberId) return res.status(400).json({ ok: false, error: 'Elige a qué barbero corresponde este usuario' });
+  if (phone && !isPhone(phone)) return res.status(400).json({ ok: false, error: 'El WhatsApp debe tener 10 dígitos' });
   const exists = await db.get('SELECT id FROM users WHERE shop_id=? AND username=?', shop.id, user);
   if (exists) return res.status(400).json({ ok: false, error: `El usuario "${user}" ya existe, elige otro nombre de usuario` });
   try {
-    const r = await db.run('INSERT INTO users (shop_id,username,display_name,role,barber_id,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',
-      shop.id, user, (displayName || '').trim() || user, role, barberId || null, bcrypt.hashSync(password, 10), nowIso());
+    const r = await db.run('INSERT INTO users (shop_id,username,display_name,phone,role,barber_id,password_hash,created_at) VALUES (?,?,?,?,?,?,?,?)',
+      shop.id, user, (displayName || '').trim() || user, (phone || '').replace(/[\s-]/g, ''), role, barberId || null, bcrypt.hashSync(password, 10), nowIso());
     res.json({ ok: true, id: Number(r.id) });
   } catch (e) {
     if (isDupError(e)) return res.status(400).json({ ok: false, error: `El usuario "${user}" ya existe, elige otro nombre de usuario` });
     throw e;
   }
+}));
+
+// Editar usuario (solo dueño): nombre, teléfono, nivel, a qué barbero
+// corresponde, activo/inactivo y nueva contraseña. El usuario (para entrar)
+// no se puede cambiar, igual que en la app de Muse.
+app.patch('/api/:slug/users/:id', auth, requireRole('dueno'), ah(async (req, res) => {
+  const shop = await shopBySlug(req.params.slug);
+  const target = await db.get('SELECT * FROM users WHERE id=? AND shop_id=?', req.params.id, shop.id);
+  if (!target) return res.status(404).json({ ok: false, error: 'Usuario no encontrado' });
+  const { displayName, phone, role, barberId, active, newPassword } = req.body || {};
+  const isSelf = Number(target.id) === Number(req.user.id);
+  if (!displayName || !(displayName || '').trim()) return res.status(400).json({ ok: false, error: 'Escribe el nombre' });
+  if (!['barbero', 'cliente', 'dueno'].includes(role)) return res.status(400).json({ ok: false, error: 'Rol inválido' });
+  if (role === 'barbero' && !barberId) return res.status(400).json({ ok: false, error: 'Elige a qué barbero corresponde este usuario' });
+  if (role === 'barbero') {
+    const brb = await db.get('SELECT id FROM barbers WHERE id=? AND shop_id=? AND active=1', barberId, shop.id);
+    if (!brb) return res.status(400).json({ ok: false, error: 'Ese barbero no existe' });
+  }
+  if (phone && !isPhone(phone)) return res.status(400).json({ ok: false, error: 'El WhatsApp debe tener 10 dígitos' });
+  if (newPassword && newPassword.length < 6) return res.status(400).json({ ok: false, error: 'La nueva contraseña debe tener al menos 6 caracteres' });
+  if (isSelf && role !== target.role) return res.status(400).json({ ok: false, error: 'No puedes cambiar tu propio nivel de acceso' });
+  if (isSelf && active === false) return res.status(400).json({ ok: false, error: 'No puedes desactivar tu propia cuenta' });
+  if (target.role === 'dueno' && role !== 'dueno') {
+    const owners = await db.get(`SELECT CAST(COUNT(*) AS INTEGER) AS c FROM users WHERE shop_id=? AND role='dueno' AND active=1 AND id<>?`, shop.id, target.id);
+    if (owners.c <= 0) return res.status(400).json({ ok: false, error: 'No puedes quitar el nivel de dueño al único dueño' });
+  }
+  await db.run('UPDATE users SET display_name=?, phone=?, role=?, barber_id=?, active=? WHERE id=? AND shop_id=?',
+    (displayName || '').trim(), (phone || '').replace(/[\s-]/g, ''), role, role === 'barbero' ? barberId : null, active === false ? 0 : 1, target.id, shop.id);
+  if (newPassword) await db.run('UPDATE users SET password_hash=? WHERE id=? AND shop_id=?', bcrypt.hashSync(newPassword, 10), target.id, shop.id);
+  res.json({ ok: true });
 }));
 
 // Borrar usuario (solo dueño): se desactiva, no se borra de la base, y sus
@@ -749,16 +780,65 @@ app.delete('/api/:slug/users/:id', auth, requireRole('dueno'), ah(async (req, re
   res.json({ ok: true });
 }));
 
-// Reportes simples
+// Reportes detallados (solo dueño): general, por fecha, por barbero,
+// por servicio, ingresos por concepto/método y listas de canceladas/atendidas.
+// Los ingresos se atribuyen a la fecha en que se registró el pago.
 app.get('/api/:slug/reports', auth, requireRole('dueno'), ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
-  const { from, to } = req.query;
-  const bookings = await db.all('SELECT * FROM bookings WHERE shop_id=? AND date>=? AND date<=?', shop.id, from || '2000-01-01', to || '2999-12-31');
-  const payments = await db.all('SELECT * FROM payments WHERE shop_id=?', shop.id);
-  const income = payments.filter((p) => p.kind !== 'reembolso').reduce((a, p) => a + p.amount_cents + p.tip_cents, 0);
+  const from = req.query.from || '2000-01-01';
+  const to = req.query.to || '2999-12-31';
+  const bookings = await db.all('SELECT * FROM bookings WHERE shop_id=? AND date>=? AND date<=? ORDER BY date, start_time', shop.id, from, to);
+  const payments = await db.all('SELECT * FROM payments WHERE shop_id=? AND substr(created_at,1,10)>=? AND substr(created_at,1,10)<=?', shop.id, from, to);
+  const sales = await db.all('SELECT ps.*, p.name AS product_name FROM product_sales ps LEFT JOIN products p ON p.id=ps.product_id WHERE ps.shop_id=? AND substr(ps.created_at,1,10)>=? AND substr(ps.created_at,1,10)<=?', shop.id, from, to);
+  const services = await db.all('SELECT * FROM services WHERE shop_id=?', shop.id);
+  const barbers = await db.all('SELECT * FROM barbers WHERE shop_id=?', shop.id);
+  const svcName = (id) => (services.find((s) => s.id === id) || {}).name || '—';
+  const brbName = (id) => (barbers.find((b) => b.id === id) || {}).name || '—';
+  const bookingById = Object.fromEntries(bookings.map((b) => [b.id, b]));
+  const inRange = (d) => d >= from && d <= to;
+  const attended = bookings.filter((b) => b.status === 'atendida');
+  const cancelled = bookings.filter((b) => b.status === 'cancelada');
+  const noShow = bookings.filter((b) => b.status === 'no_llego');
+  const pending = bookings.filter((b) => b.status === 'pendiente' || b.status === 'confirmada');
+  const paid = payments.filter((p) => p.kind !== 'reembolso');
+  const incomeCents = paid.reduce((a, p) => a + p.amount_cents + p.tip_cents, 0);
+  const tipsCents = paid.reduce((a, p) => a + (p.tip_cents || 0), 0);
+  const refundsCents = payments.filter((p) => p.kind === 'reembolso').reduce((a, p) => a + p.amount_cents, 0);
+  const productSalesCents = sales.reduce((a, s) => a + s.total_cents, 0);
   const byBarber = {};
   for (const b of bookings) byBarber[b.barber_id] = (byBarber[b.barber_id] || 0) + 1;
-  res.json({ ok: true, totalBookings: bookings.length, attended: bookings.filter((b) => b.status === 'atendida').length, noShow: bookings.filter((b) => b.status === 'no_llego').length, cancelled: bookings.filter((b) => b.status === 'cancelada').length, incomeCents: income, byBarber });
+  const payFor = (pred) => payments.filter((p) => p.kind !== 'reembolso' && bookingById[p.booking_id] && pred(bookingById[p.booking_id]));
+  const byBarberDetail = barbers.map((br) => {
+    const bs = bookings.filter((b) => b.barber_id === br.id);
+    const inc = payFor((b) => b.barber_id === br.id).reduce((a, p) => a + p.amount_cents + p.tip_cents, 0);
+    return { barberId: br.id, name: br.name, bookings: bs.length, attended: bs.filter((b) => b.status === 'atendida').length, cancelled: bs.filter((b) => b.status === 'cancelada').length, noShow: bs.filter((b) => b.status === 'no_llego').length, incomeCents: inc };
+  });
+  const byServiceDetail = services.map((sv) => {
+    const bs = bookings.filter((b) => b.service_id === sv.id);
+    const inc = payFor((b) => b.service_id === sv.id).reduce((a, p) => a + p.amount_cents + p.tip_cents, 0);
+    return { serviceId: sv.id, name: sv.name, bookings: bs.length, attended: bs.filter((b) => b.status === 'atendida').length, cancelled: bs.filter((b) => b.status === 'cancelada').length, incomeCents: inc };
+  });
+  const byDayMap = {};
+  for (const b of bookings) {
+    byDayMap[b.date] = byDayMap[b.date] || { date: b.date, bookings: 0, attended: 0, cancelled: 0, noShow: 0, incomeCents: 0 };
+    byDayMap[b.date].bookings++;
+    if (b.status === 'atendida') byDayMap[b.date].attended++;
+    if (b.status === 'cancelada') byDayMap[b.date].cancelled++;
+    if (b.status === 'no_llego') byDayMap[b.date].noShow++;
+  }
+  for (const p of paid) {
+    const d = String(p.created_at || '').slice(0, 10);
+    if (inRange(d)) { byDayMap[d] = byDayMap[d] || { date: d, bookings: 0, attended: 0, cancelled: 0, noShow: 0, incomeCents: 0 }; byDayMap[d].incomeCents += p.amount_cents + p.tip_cents; }
+  }
+  const byDay = Object.values(byDayMap).sort((a, b) => a.date.localeCompare(b.date));
+  const byMethod = {};
+  for (const p of paid) { byMethod[p.method] = byMethod[p.method] || { method: p.method, count: 0, amountCents: 0, tipsCents: 0 }; byMethod[p.method].count++; byMethod[p.method].amountCents += p.amount_cents; byMethod[p.method].tipsCents += p.tip_cents || 0; }
+  const byKind = {};
+  for (const p of payments) { byKind[p.kind] = byKind[p.kind] || { kind: p.kind, count: 0, amountCents: 0 }; byKind[p.kind].count++; byKind[p.kind].amountCents += p.amount_cents; }
+  const byProduct = {};
+  for (const s of sales) { const n = s.product_name || 'Producto'; byProduct[n] = byProduct[n] || { name: n, qty: 0, totalCents: 0 }; byProduct[n].qty += s.qty; byProduct[n].totalCents += s.total_cents; }
+  const detail = (b) => ({ id: b.id, date: b.date, startTime: b.start_time, clientName: b.client_name, clientPhone: b.client_phone, barber: brbName(b.barber_id), service: svcName(b.service_id), priceCents: b.price_cents, status: b.status });
+  res.json({ ok: true, from, to, totalBookings: bookings.length, attended: attended.length, noShow: noShow.length, cancelled: cancelled.length, pending: pending.length, incomeCents, tipsCents, refundsCents, productSalesCents, totalWithProductsCents: incomeCents + productSalesCents, paymentsCount: payments.length, avgTicketCents: attended.length ? Math.round(incomeCents / attended.length) : 0, byBarber, byBarberDetail, byServiceDetail, byDay, byMethod: Object.values(byMethod), byKind: Object.values(byKind), byProduct: Object.values(byProduct), cancelledList: cancelled.map(detail), attendedList: attended.map(detail) });
 }));
 
 app.get('/api/health', (req, res) => res.json({ ok: true, version: '1.0.0', db: db.kind }));

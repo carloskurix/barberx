@@ -130,6 +130,51 @@ async function j(method, path, body, token) {
   r = await j('POST', `/api/${SLUG}/reminders`, { bookingId, kind: '24h' }, token);
   check('marcar recordatorio 24h otra vez (sin duplicar)', r.body.ok, `status=${r.status}`);
 
+  // 9b. Reportes detallados: atendida + pago + cancelada se ven por categoría
+  r = await j('PATCH', `/api/${SLUG}/bookings/${bookingId}`, { status: 'atendida' }, token);
+  check('reportes: marcar atendida', r.body.ok, `status=${r.status}`);
+  r = await j('POST', `/api/${SLUG}/payments`, { bookingId, kind: 'pago', method: 'efectivo', amountCents: 18000, tipCents: 2000 }, token);
+  check('reportes: registrar pago', r.body.ok, `status=${r.status} ${r.body.error || ''}`);
+  const repCancel = await j('POST', `/api/public/${SLUG}/book`, { serviceId: 4, barberId: 2, clientName: 'Prueba Cancel', date: testDate, startTime: '11:00' });
+  const cancelId = repCancel.body.id;
+  r = await j('PATCH', `/api/${SLUG}/bookings/${cancelId}`, { status: 'cancelada' }, token);
+  check('reportes: marcar cancelada', r.body.ok, `status=${r.status}`);
+  r = await j('GET', `/api/${SLUG}/reports?from=${addDays(0)}&to=${addDays(35)}`, null, token);
+  check('reportes: responde con detalle', r.body.ok && Array.isArray(r.body.byDay) && Array.isArray(r.body.byBarberDetail) && Array.isArray(r.body.byServiceDetail) && Array.isArray(r.body.byMethod) && Array.isArray(r.body.byKind), `status=${r.status}`);
+  check('reportes: general cuenta atendida y cancelada', r.body.attended >= 1 && r.body.cancelled >= 1, `atendidas=${r.body.attended} canceladas=${r.body.cancelled}`);
+  check('reportes: ingresos y propina del pago', r.body.incomeCents >= 20000 && r.body.tipsCents >= 2000, `ingresos=${r.body.incomeCents} propinas=${r.body.tipsCents}`);
+  check('reportes: por barbero y por fecha incluyen la cita', r.body.byBarberDetail.some((b) => b.attended >= 1) && r.body.byDay.some((d) => d.attended >= 1), `byDay=${JSON.stringify(r.body.byDay)}`);
+  check('reportes: por método efectivo', r.body.byMethod.some((m) => m.method === 'efectivo' && m.amountCents >= 18000), `byMethod=${JSON.stringify(r.body.byMethod)}`);
+  check('reportes: listas de canceladas y atendidas', r.body.cancelledList.some((b) => b.id === cancelId) && r.body.attendedList.some((b) => b.id === bookingId), `canceladas=${r.body.cancelledList.length} atendidas=${r.body.attendedList.length}`);
+  await j('DELETE', `/api/${SLUG}/bookings/${cancelId}`, null, token);
+
+  // 9c. Usuarios como en Muse: crear con teléfono, editar nivel/contraseña, validaciones
+  r = await j('POST', `/api/${SLUG}/users`, { username: 'usr-edit', password: 'secreto1', displayName: 'Usuario Editar', phone: '55 1234 5678', role: 'cliente' }, token);
+  check('usuarios: crear con teléfono', r.body.ok, `status=${r.status} ${r.body.error || ''} id=${r.body.id}`);
+  const editUserId = r.body.id;
+  r = await j('GET', `/api/${SLUG}/shop`, null, token);
+  check('usuarios: el teléfono se guardó', r.body.users.some((u) => u.username === 'usr-edit' && u.phone === '5512345678'), `users=${JSON.stringify(r.body.users.map((u) => [u.username, u.phone]))}`);
+  r = await j('PATCH', `/api/${SLUG}/users/${editUserId}`, { displayName: 'Usuario Editado', phone: '8461137152', role: 'barbero', barberId: 1, active: true }, token);
+  check('usuarios: editar nombre, teléfono y nivel a barbero', r.body.ok, `status=${r.status} ${r.body.error || ''}`);
+  r = await j('PATCH', `/api/${SLUG}/users/${editUserId}`, { displayName: 'Usuario Editado', role: 'barbero', barberId: null, active: true }, token);
+  check('usuarios: barbero sin barbero rechaza', r.status === 400, `status=${r.status} ${r.body.error || ''}`);
+  r = await j('PATCH', `/api/${SLUG}/users/${editUserId}`, { displayName: 'Usuario Editado', role: 'barbero', barberId: 1, active: true, newPassword: 'corto' }, token);
+  check('usuarios: contraseña nueva corta rechaza', r.status === 400, `status=${r.status}`);
+  r = await j('PATCH', `/api/${SLUG}/users/${editUserId}`, { displayName: 'Usuario Editado', role: 'barbero', barberId: 1, active: true, newPassword: 'nueva123' }, token);
+  check('usuarios: cambiar contraseña', r.body.ok, `status=${r.status} ${r.body.error || ''}`);
+  r = await j('POST', `/api/${SLUG}/login`, { username: 'usr-edit', password: 'nueva123' });
+  check('usuarios: entrar con la contraseña nueva', r.body.ok && r.body.user.role === 'barbero', `status=${r.status}`);
+  const meId = (await j('GET', `/api/${SLUG}/shop`, null, token)).body.me.id;
+  r = await j('PATCH', `/api/${SLUG}/users/${meId}`, { displayName: 'Dueño Prueba', role: 'cliente', active: true }, token);
+  check('usuarios: no se puede cambiar el propio nivel', r.status === 400, `status=${r.status}`);
+  r = await j('PATCH', `/api/${SLUG}/users/${meId}`, { displayName: 'Dueño Prueba', role: 'dueno', active: false }, token);
+  check('usuarios: no se puede desactivar la propia cuenta', r.status === 400, `status=${r.status}`);
+  r = await j('PATCH', `/api/${SLUG}/users/${editUserId}`, { displayName: 'Usuario Editado', role: 'barbero', barberId: 1, active: true }, barberToken);
+  check('usuarios: barbero no puede editar usuarios', r.status === 403, `status=${r.status}`);
+  await j('DELETE', `/api/${SLUG}/users/${editUserId}`, null, token);
+  const panelTxt = await (await fetch(BASE + '/panel.html')).text();
+  check('usuarios: panel tiene la pestaña Usuarios y acceso', panelTxt.includes('Usuarios y acceso') && panelTxt.includes('Editar / nivel / contraseña') && panelTxt.includes('+ Crear cuenta') && panelTxt.includes('Qué puede hacer cada nivel'), 'panel.html');
+
   // Limpieza: borrar bloqueo y reservas de prueba
   await j('DELETE', `/api/${SLUG}/blocks/${blockId}`, null, token);
   await j('DELETE', `/api/${SLUG}/bookings/${bookingId}`, null, token);
