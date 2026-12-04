@@ -220,6 +220,23 @@ async function seed() {
   console.log('Seed: barbería de prueba creada (slug axel-prueba). Crea el dueño con POST /api/setup');
 }
 
+// ---------- Barbería vacía solo para pruebas duras (slug prueba-1) ----------
+// OJO: seed() solo corre cuando NO hay ninguna barbería, así que en la nube
+// (donde axel-prueba ya existe en Supabase) un segundo slug puesto en seed()
+// nunca aparecería. Por eso esto corre en cada arranque y solo agrega
+// prueba-1 si todavía no existe, sin tocar axel-prueba ni sus datos.
+// Nace totalmente vacía: sin servicios, sin barberos y sin citas, para que
+// Axel pruebe fuerte ahí sin revolver su barbería real.
+async function ensureTestShop() {
+  if (await shopBySlug('prueba-1')) return;
+  await db.run(`INSERT INTO shops (slug,name,phone,address,open_days,open_time,close_time,
+    slot_minutes,booking_window_days,min_lead_hours,deposit_percent,cancellation_hours,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    'prueba-1', 'Barbería Prueba 1 — solo pruebas', '',
+    '', '[1,2,3,4,5,6]', '09:00', '20:00', 30, 90, 0, 0, 24, nowIso());
+  console.log('Barbería de pruebas creada (slug prueba-1, vacía). Crea su dueño en /setup.html con slug prueba-1');
+}
+
 // ---------- Utilidades ----------
 async function shopBySlug(slug) {
   return (await db.get('SELECT * FROM shops WHERE slug=?', slug)) || null;
@@ -591,6 +608,10 @@ app.patch('/api/:slug/bookings/:id', auth, ah(async (req, res) => {
 }));
 app.delete('/api/:slug/bookings/:id', auth, requireRole('dueno'), ah(async (req, res) => {
   const shop = await shopBySlug(req.params.slug);
+  // Borrar de verdad: la cita, sus pagos y sus recordatorios, para que
+  // no queden sueltos en Reportes. Solo el dueño puede hacerlo.
+  await db.run('DELETE FROM payments WHERE booking_id=? AND shop_id=?', req.params.id, shop.id);
+  await db.run('DELETE FROM reminder_marks WHERE booking_id=?', req.params.id);
   await db.run('DELETE FROM bookings WHERE id=? AND shop_id=?', req.params.id, shop.id);
   res.json({ ok: true });
 }));
@@ -894,6 +915,7 @@ app.use((err, req, res, next) => {
     await db.ping();
     await initSchema();
     await seed();
+    await ensureTestShop();
     if (USE_PG) console.log('Base de datos: Postgres (Supabase, DATABASE_URL). Los datos YA NO se pierden al redeployar.');
     else console.log('Base de datos: SQLite local (./data/barberia.db). Sin DATABASE_URL: solo para pruebas locales; en Render free se pierde al redeployar.');
     app.listen(PORT, '0.0.0.0', () => console.log(`BARBERX en http://localhost:${PORT} — reserva pública: /b/axel-prueba — panel: /panel.html`));

@@ -148,6 +148,29 @@ async function j(method, path, body, token) {
   check('reportes: listas de canceladas y atendidas', r.body.cancelledList.some((b) => b.id === cancelId) && r.body.attendedList.some((b) => b.id === bookingId), `canceladas=${r.body.cancelledList.length} atendidas=${r.body.attendedList.length}`);
   await j('DELETE', `/api/${SLUG}/bookings/${cancelId}`, null, token);
 
+  // 9b2. Borrar cita de verdad desde el panel (botón Borrar, solo dueño):
+  // la cita, su pago y su recordatorio desaparecen; en Reportes ya no
+  // se cuenta ese dinero. Cancelar solo la esconde, borrar la quita.
+  const repBorrar = await j('POST', `/api/public/${SLUG}/book`, { serviceId: 4, barberId: 2, clientName: 'Prueba Borrar', date: testDate, startTime: '12:00' });
+  check('borrar cita: se crea la cita de prueba', repBorrar.body.ok, `id=${repBorrar.body.id}`);
+  const borrarId = repBorrar.body.id;
+  r = await j('DELETE', `/api/${SLUG}/bookings/${borrarId}`, null, barberToken);
+  check('borrar cita: el barbero no puede borrar (solo dueño)', r.status === 403, `status=${r.status}`);
+  r = await j('POST', `/api/${SLUG}/payments`, { bookingId: borrarId, kind: 'pago', method: 'efectivo', amountCents: 15000, tipCents: 1000 }, token);
+  check('borrar cita: se registra su pago', r.body.ok, `status=${r.status}`);
+  r = await j('POST', `/api/${SLUG}/reminders`, { bookingId: borrarId, kind: '24h' }, token);
+  check('borrar cita: se marca su recordatorio', r.body.ok, `status=${r.status}`);
+  const repAntes = await j('GET', `/api/${SLUG}/reports?from=${addDays(0)}&to=${addDays(35)}`, null, token);
+  const ingresoAntes = repAntes.body.incomeCents;
+  r = await j('DELETE', `/api/${SLUG}/bookings/${borrarId}`, null, token);
+  check('borrar cita: el dueño la borra', r.body.ok, `status=${r.status}`);
+  const shopDespues = await j('GET', `/api/${SLUG}/shop`, null, token);
+  check('borrar cita: ya no aparece en la agenda', shopDespues.body.ok && !shopDespues.body.bookings.some((b) => b.id === borrarId), `citas=${shopDespues.body.bookings?.length}`);
+  const repDespues = await j('GET', `/api/${SLUG}/reports?from=${addDays(0)}&to=${addDays(35)}`, null, token);
+  check('borrar cita: su pago ya no se cuenta en Reportes', repDespues.body.ok && repDespues.body.incomeCents === ingresoAntes - 16000, `antes=${ingresoAntes} despues=${repDespues.body.incomeCents}`);
+  const panelBorrar = await (await fetch(BASE + '/panel.html')).text();
+  check('borrar cita: el panel tiene el botón Borrar con confirmación', panelBorrar.includes('delBooking') && panelBorrar.includes('Sí, borrar'), 'panel.html');
+
   // 9c. Usuarios como en Muse: crear con teléfono, editar nivel/contraseña, validaciones
   r = await j('POST', `/api/${SLUG}/users`, { username: 'usr-edit', password: 'secreto1', displayName: 'Usuario Editar', phone: '55 1234 5678', role: 'cliente' }, token);
   check('usuarios: crear con teléfono', r.body.ok, `status=${r.status} ${r.body.error || ''} id=${r.body.id}`);

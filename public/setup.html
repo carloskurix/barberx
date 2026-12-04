@@ -68,7 +68,7 @@ $('f').onsubmit=async(e)=>{
     msg.textContent='❌ '+(j.error==='Ya existe una cuenta de dueño'
       ? 'Ya existe una cuenta de dueño. Entra al panel con esa cuenta, no se puede crear otra aquí.'
       : j.error==='Barbería no encontrada'
-      ? 'No encontré esa barbería (slug). Revisa que sea axel-prueba.'
+      ? 'No encontré esa barbería (slug). Revisa que lo hayas escrito bien: axel-prueba o prueba-1.'
       : (j.error||'No se pudo crear la cuenta. Inténtalo de nuevo.'));
   }catch(err){
     $('msg').className='err';

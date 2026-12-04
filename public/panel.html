@@ -294,6 +294,7 @@ function bookingCard(b, opts = {}){
     if(b.status === 'pendiente' || b.status === 'confirmada') html += `<button type="button" class="btn-ghost" onclick="setSt(${b.id},'atendida')">Marcar atendida</button><button type="button" class="btn-ghost" onclick="setSt(${b.id},'no_llego')">No llegó</button>`;
     if(rest > 0 && (b.status === 'pendiente' || b.status === 'confirmada' || b.status === 'atendida')) html += `<button type="button" class="btn-ghost" onclick="togglePay(${b.id})">${paid > 0 ? 'Cobrar el resto' : 'Registrar pago'}</button>`;
     if(b.status !== 'cancelada') html += `<button type="button" class="btn-danger" onclick="setSt(${b.id},'cancelada')">Cancelar cita</button>`;
+    if(user.role === 'dueno') html += confirmDel === 'bk' + b.id ? `<button type="button" class="btn-danger" onclick="delBooking(${b.id})">Sí, borrar</button><button type="button" class="btn-ghost" onclick="confirmDel=null;renderView()">No</button>` : `<button type="button" class="btn-danger" onclick="confirmDel='bk${b.id}';renderView()">Borrar</button>`;
     html += `</div>`;
     if(confirmId === b.id){
       html += `<div class="confirm-box"><b>Cita confirmada ✓ Avísale al cliente final:</b><div class="actions">
@@ -812,6 +813,7 @@ window.saveSvc = async id => {
   editingSvc = null; load();
 };
 window.delSvc = async id => { const j = await api(`/api/${slug}/services/${id}`, { method: 'DELETE' }); confirmDel = null; if(j.ok) load(); else alert(j.error || 'No se pudo borrar'); };
+window.delBooking = async id => { const j = await api(`/api/${slug}/bookings/${id}`, { method: 'DELETE' }); confirmDel = null; if(j.ok) load(); else alert(j.error || 'No se pudo borrar la cita'); };
 window.editBarber = id => { editingBarber = id; renderView(); };
 window.saveBarber = async id => {
   const j = await api(`/api/${slug}/barbers/${id}`, { method: 'PATCH', body: JSON.stringify({ name: $('brbEditName').value.trim(), specialty: $('brbEditSpec').value.trim() }) });
